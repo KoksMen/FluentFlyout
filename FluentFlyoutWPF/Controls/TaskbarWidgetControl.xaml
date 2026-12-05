@@ -109,6 +109,8 @@
     </UserControl.Resources>
     <Border Name="MainBorder" CornerRadius="6" Background="Transparent" MouseEnter="Grid_MouseEnter" MouseLeave="Grid_MouseLeave" MouseLeftButtonUp="Grid_MouseLeftButtonUp" PreviewMouseDown="MainBorder_PreviewMouseDown" PreviewMouseRightButtonUp="MainBorder_PreviewMouseRightButtonUp" PreviewMouseWheel="MainBorder_PreviewMouseWheel" ClipToBounds="True">
         <Grid Background="Transparent">
+            <ui:SymbolIcon x:Name="WidgetPinIcon" Symbol="Pin12" Filled="True" FontSize="10" Opacity="0.85"
+                           HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,3,4,0" Panel.ZIndex="10" Visibility="Collapsed"/>
             <Image x:Name="BackgroundImage" Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5" Opacity="0.4">
                 <Image.Effect>
                     <BlurEffect Radius="80" />
@@ -123,10 +125,6 @@
                         <Border Name="SongImageBorder" CornerRadius="5" ClipToBounds="True" Width="36" Height="36" Panel.ZIndex="2"
                                 PreviewMouseWheel="SongImageBorder_PreviewMouseWheel">
                             <Grid>
-                                <Border x:Name="WidgetPinIcon" Background="#99000000" CornerRadius="3" Padding="2" Margin="2"
-                                        HorizontalAlignment="Left" VerticalAlignment="Top" Panel.ZIndex="5" Visibility="Collapsed">
-                                    <ui:SymbolIcon Symbol="Pin12" Filled="True" FontSize="10" Foreground="White"/>
-                                </Border>
                                 <ui:SymbolIcon Name="SongImagePlaceholder" Symbol="MusicNote220" FontSize="24" Filled="True" Foreground="{DynamicResource MicaWPF.Brushes.SystemAccentColorTertiary}" />
                             </Grid>
                             <Border.Background>

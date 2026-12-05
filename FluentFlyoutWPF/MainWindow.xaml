@@ -106,21 +106,23 @@
                         </Border.Background>
                     </Border>
                     <StackPanel Name="BodyStackPanel" Orientation="Vertical" VerticalAlignment="Center" Width="194">
-                        <!-- Player switcher header - visible only when multiple players exist -->
-                        <StackPanel x:Name="PlayerSwitcherPanel" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,2" Visibility="Collapsed">
-                            <controls:Button x:Name="PlayerPrevButton" Width="22" Height="22" Padding="0"
-                                             Style="{StaticResource MicaWPF.Styles.TransparentButton}"
-                                             Click="PlayerPrevButton_Click" Focusable="False">
-                                <ui:SymbolIcon Symbol="ChevronLeft20" FontSize="12"/>
-                            </controls:Button>
-                            <ui:SymbolIcon x:Name="PinStatusIcon" Symbol="Pin16" Filled="True" FontSize="11" Margin="4,0,0,0" VerticalAlignment="Center" Opacity="0.9" Visibility="Collapsed"/>
-                            <TextBlock x:Name="PlayerNameText" VerticalAlignment="Center" FontSize="11" Opacity="0.75" Margin="4,0" TextTrimming="CharacterEllipsis" MaxWidth="115"/>
-                            <controls:Button x:Name="PlayerNextButton" Width="22" Height="22" Padding="0"
-                                             Style="{StaticResource MicaWPF.Styles.TransparentButton}"
-                                             Click="PlayerNextButton_Click" Focusable="False">
-                                <ui:SymbolIcon Symbol="ChevronRight20" FontSize="12"/>
-                            </controls:Button>
-                        </StackPanel>
+                        <!-- Player switcher header - visible when multiple players exist or pinned -->
+                        <Border x:Name="PlayerSwitcherPanel" HorizontalAlignment="Center" Margin="0,0,0,4" Padding="4,1" CornerRadius="6" Background="#12FFFFFF" Visibility="Collapsed">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <controls:Button x:Name="PlayerPrevButton" Width="20" Height="20" Padding="0"
+                                                 Style="{StaticResource MicaWPF.Styles.TransparentButton}"
+                                                 Click="PlayerPrevButton_Click" Focusable="False">
+                                    <ui:SymbolIcon Symbol="ChevronLeft20" FontSize="12"/>
+                                </controls:Button>
+                                <ui:SymbolIcon x:Name="PinStatusIcon" Symbol="Pin12" Filled="True" FontSize="11" Margin="4,0,0,0" VerticalAlignment="Center" Opacity="0.95" Visibility="Collapsed"/>
+                                <TextBlock x:Name="PlayerNameText" VerticalAlignment="Center" FontSize="11.5" FontWeight="Medium" Opacity="0.9" Margin="6,0" TextTrimming="CharacterEllipsis" MaxWidth="120"/>
+                                <controls:Button x:Name="PlayerNextButton" Width="20" Height="20" Padding="0"
+                                                 Style="{StaticResource MicaWPF.Styles.TransparentButton}"
+                                                 Click="PlayerNextButton_Click" Focusable="False">
+                                    <ui:SymbolIcon Symbol="ChevronRight20" FontSize="12"/>
+                                </controls:Button>
+                            </StackPanel>
+                        </Border>
 
                         <StackPanel Orientation="Horizontal">
                             <StackPanel Name="SongInfoStackPanel" Margin="12,0,0,0" Orientation="Vertical" VerticalAlignment="Center" Width="182"
