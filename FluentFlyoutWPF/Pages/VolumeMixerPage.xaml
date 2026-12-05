@@ -178,6 +178,23 @@
                 <controls:ToggleSwitch x:Name="TaskbarAppMiddleClickMuteToggle" IsChecked="{Binding TaskbarAppMiddleClickMuteEnabled, Mode=TwoWay}" Click="TaskbarAppMiddleClickMuteToggle_Click" />
             </ui:CardControl>
 
+            <ui:CardControl x:Name="NativeRecoveryBehaviorCard" Tag="Indexable" Icon="{ui:SymbolIcon Shield24}" Margin="0,0,0,3">
+                <ui:CardControl.Header>
+                    <StackPanel Orientation="Vertical">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{DynamicResource NativeRecoveryBehaviorTitle}" FontSize="14" FontWeight="Regular" VerticalAlignment="Center" />
+                            <ui:InfoBadge Value=" FORK " FontWeight="Bold" FontSize="10" Margin="6,-2,0,-2" Severity="Attention" />
+                        </StackPanel>
+                        <TextBlock Text="{DynamicResource NativeRecoveryBehaviorDescription}" FontSize="12" Opacity="0.5" TextWrapping="Wrap" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <ComboBox SelectedIndex="{Binding NativeRecoveryBehavior, Mode=TwoWay}" MinWidth="220">
+                    <ComboBoxItem Content="{DynamicResource NativeRecoveryOptionAsk}" />
+                    <ComboBoxItem Content="{DynamicResource NativeRecoveryOptionDisable}" />
+                    <ComboBoxItem Content="{DynamicResource NativeRecoveryOptionRetryOnce}" />
+                </ComboBox>
+            </ui:CardControl>
+
             <ui:CardControl x:Name="VolumeMixerDeviceSelectorCard" Tag="Indexable" Icon="{ui:SymbolIcon HeadphonesSoundWave24}" Margin="0,0,0,3">
                 <ui:CardControl.Header>
                     <StackPanel Orientation="Vertical">

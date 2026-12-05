@@ -82,3 +82,4 @@
 - [Тестирование](spec/appendices/testing.md).
 - [Источники](spec/appendices/sources.md).
 - [F4-A — стабилизация и доработка нативного middle-click mute](spec/functions/04a-taskbar-app-mute-hardening.md).
+- [F4-B — доработка Safe mode, восстановления и очистки native-интеграции](spec/functions/04b-native-crash-recovery-hardening.md).

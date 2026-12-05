@@ -363,4 +363,12 @@
     <system:String x:Key="TaskbarWidgetScrollVolumeMode_App">Активное медиа-приложение</system:String>
     <system:String x:Key="TaskbarWidgetScrollVolumeMode_Disabled">Отключено</system:String>
     <system:String x:Key="TaskbarWidgetScrollVolumeMode_SwitchApps">Переключение приложений</system:String>
+    <system:String x:Key="NativeRecoveryBehaviorTitle">Восстановление нативной интеграции после сбоя</system:String>
+    <system:String x:Key="NativeRecoveryBehaviorDescription">Выберите поведение нативной интеграции с панелью задач после неожиданного завершения или сбоя Explorer. Примечание: восстановление не гарантируется, если сама DLL повредила состояние Explorer.</system:String>
+    <system:String x:Key="NativeRecoveryOptionAsk">Спросить при следующем запуске</system:String>
+    <system:String x:Key="NativeRecoveryOptionDisable">Всегда оставлять выключенной</system:String>
+    <system:String x:Key="NativeRecoveryOptionRetryOnce">Повторить автоматически один раз</system:String>
+    <system:String x:Key="NativeRecoveryDialogTitle">Нативная интеграция FluentFlyout</system:String>
+    <system:String x:Key="NativeRecoveryAskMessage">FluentFlyout обнаружил, что предыдущий сеанс завершился неожиданно при активной нативной интеграции с панелью задач. Включить её снова?&#x0a;&#x0a;Совет: можно запустить приложение с флагом --safe-mode, чтобы пропустить загрузку DLL.</system:String>
+    <system:String x:Key="NativeRecoveryForcedDisabledMessage">Нативная интеграция с панелью задач завершилась сбоем два раза подряд и была принудительно отключена. Вы можете включить её вручную в настройках микшера громкости.</system:String>
 </ResourceDictionary>

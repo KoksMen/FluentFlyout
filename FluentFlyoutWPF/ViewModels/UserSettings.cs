@@ -764,6 +764,26 @@ public partial class UserSettings : ObservableObject
     public partial bool TaskbarAppMiddleClickMuteWarningAcknowledged { get; set; }
 
     /// <summary>
+    /// Native integration recovery behavior after a crash or unclean exit:
+    /// 0 = Ask on next launch (default), 1 = Always keep disabled, 2 = Retry once automatically.
+    /// </summary>
+    [ObservableProperty]
+    public partial int NativeRecoveryBehavior { get; set; }
+
+    /// <summary>
+    /// Number of consecutive failed native integration startup or crash-recovery attempts.
+    /// </summary>
+    [ObservableProperty]
+    public partial int NativeConsecutiveFailures { get; set; }
+
+    /// <summary>
+    /// Persisted marker indicating whether native integration was active in the current session.
+    /// Used to detect unclean exits or crashes on next launch.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool NativeSessionInProgress { get; set; }
+
+    /// <summary>
     /// The audio peak level for the taskbar visualizer from 1 to 3.
     /// This is used to calibrate the visualizer bar height to the audio output.
     /// </summary>
@@ -985,6 +1005,9 @@ public partial class UserSettings : ObservableObject
         TaskbarAppVolumeScrollEnabled = true;
         TaskbarAppMiddleClickMuteEnabled = false;
         TaskbarAppMiddleClickMuteWarningAcknowledged = false;
+        NativeRecoveryBehavior = 0;
+        NativeConsecutiveFailures = 0;
+        NativeSessionInProgress = false;
         AcrylicBlurOpacity = 175;
         UseAlbumArtAsAccentColor = false;
         LastUpdateNotificationUnixSeconds = 0;

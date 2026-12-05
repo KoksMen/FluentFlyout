@@ -359,4 +359,12 @@ You can help contribute translations on</System:String>
     <System:String x:Key="TaskbarWidgetScrollVolumeMode_App">Active media application</System:String>
     <System:String x:Key="TaskbarWidgetScrollVolumeMode_Disabled">Disabled</System:String>
     <System:String x:Key="TaskbarWidgetScrollVolumeMode_SwitchApps">Switch apps</System:String>
+    <System:String x:Key="NativeRecoveryBehaviorTitle">Native integration recovery after crash</System:String>
+    <System:String x:Key="NativeRecoveryBehaviorDescription">Choose how FluentFlyout handles native taskbar integration after an unexpected exit or Explorer crash. Note: recovery cannot be guaranteed if the native DLL itself corrupts Explorer.</System:String>
+    <System:String x:Key="NativeRecoveryOptionAsk">Ask on next launch</System:String>
+    <System:String x:Key="NativeRecoveryOptionDisable">Always keep disabled</System:String>
+    <System:String x:Key="NativeRecoveryOptionRetryOnce">Retry automatically once</System:String>
+    <System:String x:Key="NativeRecoveryDialogTitle">FluentFlyout Native Integration</System:String>
+    <System:String x:Key="NativeRecoveryAskMessage">FluentFlyout detected that the previous session ended unexpectedly while native taskbar integration was active. Do you want to re-enable it now?&#x0a;&#x0a;Tip: You can launch with --safe-mode to skip loading the native DLL.</System:String>
+    <System:String x:Key="NativeRecoveryForcedDisabledMessage">Native taskbar integration failed twice in a row and has been disabled. You can re-enable it manually in Volume Mixer settings.</System:String>
 </ResourceDictionary>
