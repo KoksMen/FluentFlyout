@@ -686,16 +686,18 @@ public partial class MainWindow : MicaWindow
 
 
     private string? _manuallySelectedSessionId = null;
-
-
+    private string? _pinnedSessionId = null;
+    private string? _lastStartedPlayingSessionId = null;
 
     /// <summary>
-
-    /// The currently active session ID (manually selected or auto-detected). No COM calls.
-
+    /// Whether a media session is currently pinned (shared between Player and Widget).
     /// </summary>
+    public bool IsSessionPinned => !string.IsNullOrEmpty(_pinnedSessionId);
 
-    public string? ActiveSessionId => _manuallySelectedSessionId;
+    /// <summary>
+    /// The currently active session ID (pinned, manually selected, or auto-detected). No COM calls.
+    /// </summary>
+    public string? ActiveSessionId => !string.IsNullOrEmpty(_pinnedSessionId) ? _pinnedSessionId : _manuallySelectedSessionId;
 
 
 
@@ -762,6 +764,20 @@ public partial class MainWindow : MicaWindow
         if (validSessions.Count == 0) return null;
 
 
+
+        // 0. Pinned session takes absolute priority
+        if (!string.IsNullOrEmpty(_pinnedSessionId))
+        {
+            var pinned = validSessions.FirstOrDefault(s => s.Id == _pinnedSessionId);
+            if (pinned != null)
+                return pinned;
+
+            // Pinned session disappeared: clear pin and fall back to latest playing or first available
+            _pinnedSessionId = null;
+            _manuallySelectedSessionId = null;
+            Dispatcher.BeginInvoke(UpdatePinUi);
+            return ResolveUnpinnedFallbackSession(validSessions);
+        }
 
         // 1. Manually selected session takes priority (no COM needed)
 
@@ -830,6 +846,7 @@ public partial class MainWindow : MicaWindow
     public void CycleMediaSession(bool next)
 
     {
+        if (IsSessionPinned) return;
 
         var validSessions = GetValidMediaSessions();
 
@@ -2040,9 +2057,13 @@ public partial class MainWindow : MicaWindow
 
                 {
 
-                    // Auto-switch to the session that just started playing
+                    _lastStartedPlayingSessionId = mediaSession.Id;
 
-                    _manuallySelectedSessionId = mediaSession.Id;
+                    if (!IsSessionPinned)
+                    {
+                        // Auto-switch to the session that just started playing
+                        _manuallySelectedSessionId = mediaSession.Id;
+                    }
 
                 }
 
@@ -3840,7 +3861,7 @@ public partial class MainWindow : MicaWindow
 
                 var allSessions = GetValidMediaSessions();
 
-                if (allSessions.Count > 1)
+                if (allSessions.Count > 1 || IsSessionPinned)
 
                 {
 
@@ -3861,6 +3882,8 @@ public partial class MainWindow : MicaWindow
                     PlayerSwitcherPanel.Visibility = Visibility.Collapsed;
 
                 }
+
+                UpdatePinUi();
 
 
 
@@ -3991,6 +4014,7 @@ public partial class MainWindow : MicaWindow
     private void MainWindow_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
 
     {
+        if (IsSessionPinned) return;
 
         var validSessions = GetValidMediaSessions();
 
@@ -4012,6 +4036,92 @@ public partial class MainWindow : MicaWindow
 
         if (active != null) UpdateUI(active);
 
+    }
+
+    public event Action<bool>? PinStateChanged;
+
+    private MediaSession? ResolveUnpinnedFallbackSession(List<MediaSession> validSessions)
+    {
+        if (validSessions.Count == 0) return null;
+
+        if (!string.IsNullOrEmpty(_lastStartedPlayingSessionId))
+        {
+            var lastPlayed = validSessions.FirstOrDefault(s => s.Id == _lastStartedPlayingSessionId);
+            if (lastPlayed != null)
+            {
+                try
+                {
+                    if (lastPlayed.ControlSession?.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                        return lastPlayed;
+                }
+                catch { }
+            }
+        }
+
+        var playing = validSessions.FirstOrDefault(s =>
+        {
+            try { return s.ControlSession?.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing; }
+            catch { return false; }
+        });
+
+        return playing ?? validSessions.FirstOrDefault();
+    }
+
+    public void TogglePinCurrentSession()
+    {
+        if (IsSessionPinned)
+        {
+            _pinnedSessionId = null;
+            _manuallySelectedSessionId = null;
+            var validSessions = GetValidMediaSessions();
+            var fallback = ResolveUnpinnedFallbackSession(validSessions);
+            if (fallback != null)
+            {
+                _manuallySelectedSessionId = fallback.Id;
+                UpdateUI(fallback);
+            }
+            else
+            {
+                UpdatePinUi();
+            }
+        }
+        else
+        {
+            var active = GetActiveMediaSession();
+            if (active == null) return;
+            _pinnedSessionId = active.Id;
+            _manuallySelectedSessionId = active.Id;
+            UpdateUI(active);
+        }
+    }
+
+    public void UpdatePinUi()
+    {
+        bool pinned = IsSessionPinned;
+        PinStatusIcon.Visibility = pinned ? Visibility.Visible : Visibility.Collapsed;
+        PlayerPrevButton.IsEnabled = !pinned;
+        PlayerNextButton.IsEnabled = !pinned;
+        PlayerPrevButton.Opacity = pinned ? 0.4 : 1.0;
+        PlayerNextButton.Opacity = pinned ? 0.4 : 1.0;
+        if (pinned)
+        {
+            PlayerSwitcherPanel.Visibility = Visibility.Visible;
+        }
+        else if (GetValidMediaSessions().Count <= 1)
+        {
+            PlayerSwitcherPanel.Visibility = Visibility.Collapsed;
+        }
+
+        PinStateChanged?.Invoke(pinned);
+    }
+
+    private void MainWindow_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle)
+        {
+            TogglePinCurrentSession();
+            e.Handled = true;
+        }
     }
 
 

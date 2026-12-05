@@ -8,7 +8,7 @@
     xmlns:controls="clr-namespace:MicaWPF.Controls;assembly=MicaWPF"
     Height="150" Width="310" Top="-9999"
     WindowStyle="None" mc:Ignorable="d" ShowInTaskbar="False"
-    ResizeMode="NoResize" MouseEnter="MicaWindow_MouseEnter" PreviewMouseWheel="MainWindow_PreviewMouseWheel" Deactivated="MainWindow_Deactivated"
+    ResizeMode="NoResize" MouseEnter="MicaWindow_MouseEnter" PreviewMouseWheel="MainWindow_PreviewMouseWheel" PreviewMouseDown="MainWindow_PreviewMouseDown" Deactivated="MainWindow_Deactivated"
     ChangeTitleColorWhenInactive="False"
     TextOptions.TextRenderingMode="ClearType" TextOptions.TextFormattingMode="Ideal" 
     FontFamily="{Binding FontFamily}"
@@ -108,6 +108,7 @@
                     <StackPanel Name="BodyStackPanel" Orientation="Vertical" VerticalAlignment="Center" Width="194">
                         <!-- Player switcher header - visible only when multiple players exist -->
                         <StackPanel x:Name="PlayerSwitcherPanel" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,2" Visibility="Collapsed">
+                            <ui:SymbolIcon x:Name="PinStatusIcon" Symbol="Pin16" FontSize="12" Margin="0,0,4,0" VerticalAlignment="Center" Visibility="Collapsed"/>
                             <controls:Button x:Name="PlayerPrevButton" Width="22" Height="22" Padding="0"
                                              Style="{StaticResource MicaWPF.Styles.TransparentButton}"
                                              Click="PlayerPrevButton_Click" Focusable="False">

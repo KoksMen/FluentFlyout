@@ -63,6 +63,24 @@ public partial class TaskbarWidgetControl : UserControl
         // Apply Windows theme colors (independent of the app theme setting)
         ApplyWindowsTheme();
 
+        Loaded += (s, e) =>
+        {
+            var mw = _mainWindow ?? (MainWindow)Application.Current.MainWindow;
+            if (mw != null)
+            {
+                mw.PinStateChanged += MainWindow_PinStateChanged;
+                MainWindow_PinStateChanged(mw.IsSessionPinned);
+            }
+        };
+        Unloaded += (s, e) =>
+        {
+            var mw = _mainWindow ?? (MainWindow)Application.Current.MainWindow;
+            if (mw != null)
+            {
+                mw.PinStateChanged -= MainWindow_PinStateChanged;
+            }
+        };
+
         // Set DataContext for bindings
         DataContext = SettingsManager.Current;
 
@@ -738,6 +756,7 @@ public partial class TaskbarWidgetControl : UserControl
         }
         else if (mode == 3)
         {
+            if (mw.IsSessionPinned) return;
             mw.CycleMediaSession(next: e.Delta < 0);
             return;
         }
@@ -773,6 +792,24 @@ public partial class TaskbarWidgetControl : UserControl
             Height = 40;
             SongImageBorder.Width = 36;
             SongImageBorder.Height = 36;
+        }
+    }
+
+    private void MainWindow_PinStateChanged(bool isPinned)
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            WidgetPinIcon.Visibility = isPinned ? Visibility.Visible : Visibility.Collapsed;
+        });
+    }
+
+    private void MainBorder_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle)
+        {
+            var mw = _mainWindow ?? (MainWindow)Application.Current.MainWindow;
+            mw?.TogglePinCurrentSession();
+            e.Handled = true;
         }
     }
 
