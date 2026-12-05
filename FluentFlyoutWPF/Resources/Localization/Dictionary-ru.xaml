@@ -341,6 +341,10 @@
     <system:String x:Key="SoundMutedText">Звук выключен</system:String>
     <system:String x:Key="SoundUnmutedText">Звук включен</system:String>
     <system:String x:Key="TaskbarAppVolumeScrollTitle">Громкость приложений на панели задач</system:String>
+    <system:String x:Key="TaskbarAppMiddleClickMuteTitle">Mute приложения средним кликом по панели задач</system:String>
+    <system:String x:Key="TaskbarAppMiddleClickMuteDescription">Средний клик по значку приложения на панели задач отключает или включает звук всех его аудиосессий (заменяет открытие нового окна)</system:String>
+    <system:String x:Key="TaskbarAppMiddleClickMuteWarningTitle">Заменить стандартный средний клик Windows?</system:String>
+    <system:String x:Key="TaskbarAppMiddleClickMuteWarningMessage">Обычно средний клик по значку приложения на панели задач открывает новое окно. Включение этой функции заменит стандартное действие на переключение звука (mute) аудиосессий приложения.</system:String>
     <system:String x:Key="TaskbarAppVolumeScrollDescription">Прокрутка колёсиком мыши по значку любого приложения на панели задач изменяет его громкость</system:String>
     <system:String x:Key="VolumeMixerDeviceSelectorTitle">Выбор аудиоустройств в микшере</system:String>
     <system:String x:Key="VolumeMixerDeviceSelectorDescription">Отображать выпадающие списки устройств воспроизведения и записи звука</system:String>

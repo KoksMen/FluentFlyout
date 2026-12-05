@@ -337,6 +337,10 @@ You can help contribute translations on</System:String>
     <System:String x:Key="SoundMutedText">Sound Off</System:String>
     <System:String x:Key="SoundUnmutedText">Sound On</System:String>
     <System:String x:Key="TaskbarAppVolumeScrollTitle">Taskbar App Volume Control</System:String>
+    <System:String x:Key="TaskbarAppMiddleClickMuteTitle">Taskbar Middle-Click App Mute</System:String>
+    <System:String x:Key="TaskbarAppMiddleClickMuteDescription">Middle-click a taskbar app icon to mute or unmute all of its audio sessions (replaces opening a new window)</System:String>
+    <System:String x:Key="TaskbarAppMiddleClickMuteWarningTitle">Replace Windows Middle-Click?</System:String>
+    <System:String x:Key="TaskbarAppMiddleClickMuteWarningMessage">Middle-clicking an app icon on the taskbar normally opens a new window in Windows. Enabling this option replaces that behavior with muting or unmuting the app's audio sessions when audio is playing.</System:String>
     <System:String x:Key="TaskbarAppVolumeScrollDescription">Scroll the mouse wheel over any application icon on the taskbar to adjust its volume</System:String>
     <System:String x:Key="VolumeMixerDeviceSelectorTitle">Audio device selectors in mixer</System:String>
     <System:String x:Key="VolumeMixerDeviceSelectorDescription">Display dropdown selectors for playback and recording devices</System:String>

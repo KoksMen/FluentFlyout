@@ -386,41 +386,45 @@ public partial class MainWindow : MicaWindow
         _taskbarAppVolumeService = new TaskbarAppVolumeService(this);
 
         if (SettingsManager.Current.TaskbarAppVolumeScrollEnabled)
-
         {
-
             _taskbarAppVolumeService.Start();
-
         }
 
-
+        if (SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
+        {
+            if (!_taskbarAppVolumeService.StartNativeMiddleClickMute())
+            {
+                SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+            }
+        }
 
         SettingsManager.Current.PropertyChanged += (s, e) =>
-
         {
-
             if (e.PropertyName == nameof(UserSettings.TaskbarAppVolumeScrollEnabled))
-
             {
-
                 if (SettingsManager.Current.TaskbarAppVolumeScrollEnabled)
-
                 {
-
                     _taskbarAppVolumeService?.Start();
-
                 }
-
                 else
-
                 {
-
                     _taskbarAppVolumeService?.Stop();
-
                 }
-
             }
-
+            else if (e.PropertyName == nameof(UserSettings.TaskbarAppMiddleClickMuteEnabled))
+            {
+                if (SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
+                {
+                    if (_taskbarAppVolumeService == null || !_taskbarAppVolumeService.StartNativeMiddleClickMute())
+                    {
+                        SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+                    }
+                }
+                else
+                {
+                    _taskbarAppVolumeService?.StopNativeMiddleClickMute();
+                }
+            }
         };
 
 
