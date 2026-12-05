@@ -390,13 +390,7 @@ public partial class MainWindow : MicaWindow
             _taskbarAppVolumeService.Start();
         }
 
-        if (SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
-        {
-            if (!_taskbarAppVolumeService.StartNativeMiddleClickMute())
-            {
-                SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
-            }
-        }
+        _taskbarAppVolumeService.HandleStartupNativeMiddleClickMute();
 
         SettingsManager.Current.PropertyChanged += (s, e) =>
         {
@@ -415,7 +409,11 @@ public partial class MainWindow : MicaWindow
             {
                 if (SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
                 {
-                    if (_taskbarAppVolumeService == null || !_taskbarAppVolumeService.StartNativeMiddleClickMute())
+                    if (NativeTaskbarBridge.IsSafeModeRequested())
+                    {
+                        Logger.Info("Safe mode active (--safe-mode); preserving TaskbarAppMiddleClickMuteEnabled for next normal launch.");
+                    }
+                    else if (_taskbarAppVolumeService == null || !_taskbarAppVolumeService.StartNativeMiddleClickMute())
                     {
                         SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
                     }
@@ -4931,6 +4929,7 @@ public partial class MainWindow : MicaWindow
 
 
             // Defer recovery, do NOT touch tray/taskbar immediately
+            _taskbarAppVolumeService?.HandleExplorerRestart();
 
             Dispatcher.BeginInvoke(async () =>
 

@@ -125,24 +125,159 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
     public bool StartNativeMiddleClickMute()
     {
         if (_isDisposed) return false;
+        if (NativeTaskbarBridge.IsSafeModeRequested())
+        {
+            Logger.Info("[TaskbarAppVolume] Safe mode active (--safe-mode); skipping native DLL load.");
+            return false;
+        }
 
         _nativeBridge ??= new NativeTaskbarBridge(OnQueryMiddleDown, OnExecMiddleUp);
         if (_nativeBridge.IsActive) return true;
 
+        SettingsManager.Current.NativeSessionInProgress = true;
+        SettingsManager.SaveSettings();
+
         bool started = _nativeBridge.Start();
         if (!started)
         {
+            SettingsManager.Current.NativeSessionInProgress = false;
+            SettingsManager.Current.NativeConsecutiveFailures++;
+            SettingsManager.SaveSettings();
             Logger.Warn($"[TaskbarAppVolume] Native middle-click mute failed to start: {_nativeBridge.LastErrorReason}");
+        }
+        else if (SettingsManager.Current.NativeConsecutiveFailures != 0)
+        {
+            SettingsManager.Current.NativeConsecutiveFailures = 0;
+            SettingsManager.SaveSettings();
         }
         return started;
     }
 
-    public void StopNativeMiddleClickMute()
+    public void StopNativeMiddleClickMute(bool isCleanShutdown = true)
     {
         _pendingMiddleClickAppName = null;
         _pendingMiddleClickBounds = Rect.Empty;
         _pendingMiddleClickTaskbarHwnd = IntPtr.Zero;
         _nativeBridge?.Stop();
+
+        if (isCleanShutdown)
+        {
+            bool changed = SettingsManager.Current.NativeSessionInProgress ||
+                           SettingsManager.Current.NativeConsecutiveFailures != 0;
+            SettingsManager.Current.NativeSessionInProgress = false;
+            SettingsManager.Current.NativeConsecutiveFailures = 0;
+            if (changed)
+            {
+                SettingsManager.SaveSettings();
+            }
+        }
+    }
+
+    public void HandleStartupNativeMiddleClickMute()
+    {
+        if (_isDisposed || !SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
+        {
+            return;
+        }
+
+        if (NativeTaskbarBridge.IsSafeModeRequested())
+        {
+            Logger.Info("[TaskbarAppVolume] Safe mode active (--safe-mode); skipping native taskbar integration.");
+            return;
+        }
+
+        if (SettingsManager.Current.NativeSessionInProgress)
+        {
+            SettingsManager.Current.NativeSessionInProgress = false;
+            SettingsManager.Current.NativeConsecutiveFailures++;
+            SettingsManager.SaveSettings();
+
+            if (!TryRecoverAfterFailure(showForcedDisabledDialog: true))
+            {
+                return;
+            }
+        }
+
+        if (!StartNativeMiddleClickMute())
+        {
+            SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+            SettingsManager.SaveSettings();
+        }
+    }
+
+    public void HandleExplorerRestart()
+    {
+        if (_isDisposed || !SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
+        {
+            return;
+        }
+
+        if (NativeTaskbarBridge.IsSafeModeRequested())
+        {
+            Logger.Info("[TaskbarAppVolume] Explorer restarted in safe mode; native DLL remains unloaded.");
+            return;
+        }
+
+        // Clean up stale hook/MMF from the previous Explorer process without resetting failure count
+        StopNativeMiddleClickMute(isCleanShutdown: false);
+
+        SettingsManager.Current.NativeSessionInProgress = false;
+        SettingsManager.Current.NativeConsecutiveFailures++;
+        SettingsManager.SaveSettings();
+
+        if (!TryRecoverAfterFailure(showForcedDisabledDialog: true))
+        {
+            return;
+        }
+
+        if (!StartNativeMiddleClickMute())
+        {
+            SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+            SettingsManager.SaveSettings();
+        }
+    }
+
+    private static bool TryRecoverAfterFailure(bool showForcedDisabledDialog)
+    {
+        if (SettingsManager.Current.NativeConsecutiveFailures >= 2)
+        {
+            SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+            SettingsManager.SaveSettings();
+            if (showForcedDisabledDialog)
+            {
+                System.Windows.MessageBox.Show(
+                    (string)System.Windows.Application.Current.FindResource("NativeRecoveryForcedDisabledMessage"),
+                    (string)System.Windows.Application.Current.FindResource("NativeRecoveryDialogTitle"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+            return false;
+        }
+
+        if (SettingsManager.Current.NativeRecoveryBehavior == 1)
+        {
+            // Always keep disabled after restart/crash
+            SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+            SettingsManager.SaveSettings();
+            return false;
+        }
+
+        if (SettingsManager.Current.NativeRecoveryBehavior == 0)
+        {
+            var result = System.Windows.MessageBox.Show(
+                (string)System.Windows.Application.Current.FindResource("NativeRecoveryAskMessage"),
+                (string)System.Windows.Application.Current.FindResource("NativeRecoveryDialogTitle"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (result != MessageBoxResult.Yes)
+            {
+                SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+                SettingsManager.SaveSettings();
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public string? NativeBridgeLastError => _nativeBridge?.LastErrorReason;

@@ -97,6 +97,7 @@ namespace
         {
             InterlockedExchange(&g_pConfig->failOpen, 1);
             InterlockedExchange(&g_pConfig->enabled, 0);
+            InterlockedExchange(&g_pConfig->shutdownRequested, 1);
         }
 
         CloseHandle(hHost);
@@ -139,7 +140,9 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
     MSG* pMsg = reinterpret_cast<MSG*>(lParam);
     bool shouldPassThrough = true;
 
-    if (pConfig != nullptr)
+    if (pConfig != nullptr &&
+        InterlockedCompareExchange(&pConfig->failOpen, 0, 0) == 0 &&
+        InterlockedCompareExchange(&pConfig->shutdownRequested, 0, 0) == 0)
     {
         HWND ipcHwnd = reinterpret_cast<HWND>(pConfig->ipcWindowHandle);
         if (ipcHwnd != nullptr && IsWindow(ipcHwnd))
@@ -206,6 +209,10 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
         else
         {
             g_interceptedMiddleDown = false;
+            // Connection broken: enforce fail-open and request shutdown
+            InterlockedExchange(&pConfig->failOpen, 1);
+            InterlockedExchange(&pConfig->enabled, 0);
+            InterlockedExchange(&pConfig->shutdownRequested, 1);
         }
     }
     else
@@ -226,7 +233,7 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID)
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpvReserved)
 {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH)
     {
@@ -238,6 +245,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID)
         if (g_hShutdownEvent != nullptr)
         {
             SetEvent(g_hShutdownEvent);
+        }
+        if (g_hWatchdogThread != nullptr)
+        {
+            if (lpvReserved == nullptr)
+            {
+                WaitForSingleObject(g_hWatchdogThread, 200);
+            }
+            CloseHandle(g_hWatchdogThread);
+            g_hWatchdogThread = nullptr;
+        }
+        if (g_hShutdownEvent != nullptr)
+        {
+            CloseHandle(g_hShutdownEvent);
+            g_hShutdownEvent = nullptr;
         }
         CleanupSharedState();
     }
