@@ -120,10 +120,13 @@
                         <ScaleTransform ScaleX="0.9" ScaleY="0.9" />
                     </Grid.RenderTransform>
                     <StackPanel Name="MainStackPanel" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center" Width="Auto" Margin="4,0,-100,0">
-                        <ui:SymbolIcon x:Name="WidgetPinIcon" Symbol="Pin12" FontSize="12" Margin="0,0,4,0" VerticalAlignment="Center" Opacity="0.85" Visibility="Collapsed"/>
                         <Border Name="SongImageBorder" CornerRadius="5" ClipToBounds="True" Width="36" Height="36" Panel.ZIndex="2"
                                 PreviewMouseWheel="SongImageBorder_PreviewMouseWheel">
                             <Grid>
+                                <Border x:Name="WidgetPinIcon" Background="#99000000" CornerRadius="3" Padding="2" Margin="2"
+                                        HorizontalAlignment="Left" VerticalAlignment="Top" Panel.ZIndex="5" Visibility="Collapsed">
+                                    <ui:SymbolIcon Symbol="Pin12" Filled="True" FontSize="10" Foreground="White"/>
+                                </Border>
                                 <ui:SymbolIcon Name="SongImagePlaceholder" Symbol="MusicNote220" FontSize="24" Filled="True" Foreground="{DynamicResource MicaWPF.Brushes.SystemAccentColorTertiary}" />
                             </Grid>
                             <Border.Background>

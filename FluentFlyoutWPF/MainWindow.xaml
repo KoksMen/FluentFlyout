@@ -108,12 +108,12 @@
                     <StackPanel Name="BodyStackPanel" Orientation="Vertical" VerticalAlignment="Center" Width="194">
                         <!-- Player switcher header - visible only when multiple players exist -->
                         <StackPanel x:Name="PlayerSwitcherPanel" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,2" Visibility="Collapsed">
-                            <ui:SymbolIcon x:Name="PinStatusIcon" Symbol="Pin16" FontSize="12" Margin="0,0,4,0" VerticalAlignment="Center" Visibility="Collapsed"/>
                             <controls:Button x:Name="PlayerPrevButton" Width="22" Height="22" Padding="0"
                                              Style="{StaticResource MicaWPF.Styles.TransparentButton}"
                                              Click="PlayerPrevButton_Click" Focusable="False">
                                 <ui:SymbolIcon Symbol="ChevronLeft20" FontSize="12"/>
                             </controls:Button>
+                            <ui:SymbolIcon x:Name="PinStatusIcon" Symbol="Pin16" Filled="True" FontSize="11" Margin="4,0,0,0" VerticalAlignment="Center" Opacity="0.9" Visibility="Collapsed"/>
                             <TextBlock x:Name="PlayerNameText" VerticalAlignment="Center" FontSize="11" Opacity="0.75" Margin="4,0" TextTrimming="CharacterEllipsis" MaxWidth="115"/>
                             <controls:Button x:Name="PlayerNextButton" Width="22" Height="22" Padding="0"
                                              Style="{StaticResource MicaWPF.Styles.TransparentButton}"

@@ -4101,8 +4101,8 @@ public partial class MainWindow : MicaWindow
         PinStatusIcon.Visibility = pinned ? Visibility.Visible : Visibility.Collapsed;
         PlayerPrevButton.IsEnabled = !pinned;
         PlayerNextButton.IsEnabled = !pinned;
-        PlayerPrevButton.Opacity = pinned ? 0.4 : 1.0;
-        PlayerNextButton.Opacity = pinned ? 0.4 : 1.0;
+        PlayerPrevButton.Opacity = pinned ? 0.2 : 1.0;
+        PlayerNextButton.Opacity = pinned ? 0.2 : 1.0;
         if (pinned)
         {
             PlayerSwitcherPanel.Visibility = Visibility.Visible;
