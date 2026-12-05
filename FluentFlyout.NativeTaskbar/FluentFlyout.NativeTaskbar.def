@@ -1,0 +1,4 @@
+LIBRARY FluentFlyout.NativeTaskbar
+EXPORTS
+    FFNT_GetContractVersion
+    FFNT_GetMsgProc

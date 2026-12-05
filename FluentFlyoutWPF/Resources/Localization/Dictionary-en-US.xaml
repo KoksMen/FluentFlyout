@@ -330,6 +330,7 @@ You can help contribute translations on</System:String>
     <!-- Volume Mixer Enhancements & Hotkeys -->
     <System:String x:Key="PlaybackDeviceText">Playback Device</System:String>
     <System:String x:Key="RecordingDeviceText">Recording Device</System:String>
+    <System:String x:Key="AudioDeviceSwitchFailedText">Could not switch audio device. Reverted to active system device.</System:String>
     <System:String x:Key="MicrophoneText">Microphone</System:String>
     <System:String x:Key="MicrophoneMutedText">Microphone Off</System:String>
     <System:String x:Key="MicrophoneUnmutedText">Microphone On</System:String>

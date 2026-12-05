@@ -1,0 +1,395 @@
+// Copyright (c) 2024-2026 The FluentFlyout Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+using NLog;
+using System.Diagnostics;
+using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Interop;
+
+namespace FluentFlyoutWPF.Classes.Services;
+
+public sealed partial class NativeTaskbarBridge : IDisposable
+{
+    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+
+    private const uint ContractVersion = 1;
+    private const int WhGetMessage = 3;
+    private const int WmFfntQueryMiddleDown = 0x8000 + 0x401;
+    private const int WmFfntExecMiddleUp = 0x8000 + 0x402;
+    private const int ResultPassThrough = 0;
+    private const int ResultIntercept = 1;
+    private const string DllFileName = "FluentFlyout.NativeTaskbar.dll";
+    private const string SharedMemPrefix = @"Local\FluentFlyout_NativeTaskbar_";
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct FfntSharedConfig
+    {
+        public uint ContractVersion;
+        public uint HostProcessId;
+        public ulong IpcWindowHandle;
+        public int Enabled;
+        public int FailOpen;
+        public int ShutdownRequested;
+        public int ActiveCallbacks;
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "LoadLibraryW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial IntPtr LoadLibrary(string lpLibFileName);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FreeLibrary(IntPtr hModule);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetProcAddress", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+
+    [LibraryImport("user32.dll", EntryPoint = "FindWindowW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial IntPtr FindWindow(string lpClassName, string? lpWindowName);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    private static partial uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [LibraryImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
+    private static partial IntPtr SetWindowsHookEx(int idHook, IntPtr lpfn, IntPtr hMod, uint dwThreadId);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint GetContractVersionDelegate();
+
+    private readonly Func<Point, bool> _onQueryMiddleDown;
+    private readonly Action<Point> _onExecMiddleUp;
+
+    private HwndSource? _ipcSource;
+    private MemoryMappedFile? _mmf;
+    private MemoryMappedViewAccessor? _mmfView;
+    private IntPtr _nativeModule;
+    private IntPtr _hookHandle;
+    private bool _isDisposed;
+
+    public bool IsActive => _hookHandle != IntPtr.Zero;
+    public string? LastErrorReason { get; private set; }
+
+    public NativeTaskbarBridge(Func<Point, bool> onQueryMiddleDown, Action<Point> onExecMiddleUp)
+    {
+        _onQueryMiddleDown = onQueryMiddleDown;
+        _onExecMiddleUp = onExecMiddleUp;
+    }
+
+    public static bool IsSafeModeRequested()
+    {
+        return Environment.GetCommandLineArgs()
+            .Any(arg => string.Equals(arg, "--safe-mode", StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static bool IsSupportedEnvironment(out string? reason)
+    {
+        if (IsSafeModeRequested())
+        {
+            reason = "Safe mode is active (--safe-mode).";
+            return false;
+        }
+
+        if (!Environment.Is64BitProcess || RuntimeInformation.OSArchitecture != Architecture.X64)
+        {
+            reason = "Native taskbar integration requires x64.";
+            return false;
+        }
+
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT || Environment.OSVersion.Version.Build < 22000)
+        {
+            reason = "Native taskbar integration requires Windows 11.";
+            return false;
+        }
+
+        reason = null;
+        return true;
+    }
+
+    public bool Start()
+    {
+        if (_isDisposed) return false;
+        if (IsActive) return true;
+
+        LastErrorReason = null;
+
+        if (!IsSupportedEnvironment(out var envReason))
+        {
+            LastErrorReason = envReason;
+            Logger.Warn($"[NativeTaskbar] Unsupported environment: {envReason}");
+            return false;
+        }
+
+        string dllPath = Path.Combine(AppContext.BaseDirectory, DllFileName);
+        if (!File.Exists(dllPath))
+        {
+            LastErrorReason = $"{DllFileName} not found.";
+            Logger.Warn($"[NativeTaskbar] {LastErrorReason}");
+            return false;
+        }
+
+        if (!IsValidPeX64(dllPath))
+        {
+            LastErrorReason = $"{DllFileName} failed x64 PE integrity check.";
+            Logger.Error($"[NativeTaskbar] {LastErrorReason}");
+            return false;
+        }
+
+        IntPtr trayHwnd = FindWindow("Shell_TrayWnd", null);
+        if (trayHwnd == IntPtr.Zero)
+        {
+            LastErrorReason = "Shell_TrayWnd not found.";
+            Logger.Warn($"[NativeTaskbar] {LastErrorReason}");
+            return false;
+        }
+
+        uint explorerThreadId = GetWindowThreadProcessId(trayHwnd, out uint explorerPid);
+        if (explorerThreadId == 0 || explorerPid == 0)
+        {
+            LastErrorReason = "Failed to resolve Explorer UI thread.";
+            Logger.Warn($"[NativeTaskbar] {LastErrorReason}");
+            return false;
+        }
+
+        try
+        {
+            using var explorerProc = Process.GetProcessById((int)explorerPid);
+            if (!string.Equals(explorerProc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase))
+            {
+                LastErrorReason = $"Unexpected shell process: {explorerProc.ProcessName}.";
+                Logger.Warn($"[NativeTaskbar] {LastErrorReason}");
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            LastErrorReason = $"Failed to verify explorer.exe process: {ex.Message}";
+            Logger.Warn(ex, "[NativeTaskbar] Failed to verify explorer.exe process.");
+            return false;
+        }
+
+        try
+        {
+            _nativeModule = LoadLibrary(dllPath);
+            if (_nativeModule == IntPtr.Zero)
+            {
+                LastErrorReason = $"LoadLibrary failed (Win32 {Marshal.GetLastWin32Error()}).";
+                Logger.Error($"[NativeTaskbar] {LastErrorReason}");
+                Stop();
+                return false;
+            }
+
+            IntPtr verPtr = GetProcAddress(_nativeModule, "FFNT_GetContractVersion");
+            IntPtr procPtr = GetProcAddress(_nativeModule, "FFNT_GetMsgProc");
+            if (verPtr == IntPtr.Zero || procPtr == IntPtr.Zero)
+            {
+                LastErrorReason = "Missing required exports in native DLL.";
+                Logger.Error($"[NativeTaskbar] {LastErrorReason}");
+                Stop();
+                return false;
+            }
+
+            var getVer = Marshal.GetDelegateForFunctionPointer<GetContractVersionDelegate>(verPtr);
+            uint version = getVer();
+            if (version != ContractVersion)
+            {
+                LastErrorReason = $"Contract version mismatch: expected {ContractVersion}, got {version}.";
+                Logger.Error($"[NativeTaskbar] {LastErrorReason}");
+                Stop();
+                return false;
+            }
+
+            EnsureIpcWindow();
+
+            string mapName = $"{SharedMemPrefix}{explorerPid}";
+            _mmf = MemoryMappedFile.CreateOrOpen(mapName, Marshal.SizeOf<FfntSharedConfig>());
+            _mmfView = _mmf.CreateViewAccessor(0, Marshal.SizeOf<FfntSharedConfig>());
+
+            var cfg = new FfntSharedConfig
+            {
+                ContractVersion = ContractVersion,
+                HostProcessId = (uint)Environment.ProcessId,
+                IpcWindowHandle = (ulong)_ipcSource!.Handle.ToInt64(),
+                Enabled = 1,
+                FailOpen = 0,
+                ShutdownRequested = 0,
+                ActiveCallbacks = 0
+            };
+            _mmfView.Write(0, ref cfg);
+
+            _hookHandle = SetWindowsHookEx(WhGetMessage, procPtr, _nativeModule, explorerThreadId);
+            if (_hookHandle == IntPtr.Zero)
+            {
+                LastErrorReason = $"SetWindowsHookEx failed (Win32 {Marshal.GetLastWin32Error()}).";
+                Logger.Error($"[NativeTaskbar] {LastErrorReason}");
+                Stop();
+                return false;
+            }
+
+            Logger.Info($"[NativeTaskbar] Attached to explorer.exe PID {explorerPid}, thread {explorerThreadId}.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastErrorReason = ex.Message;
+            Logger.Error(ex, "[NativeTaskbar] Failed to start native taskbar bridge.");
+            Stop();
+            return false;
+        }
+    }
+
+    public void Stop()
+    {
+        if (_mmfView != null)
+        {
+            try
+            {
+                _mmfView.Read(0, out FfntSharedConfig cfg);
+                cfg.FailOpen = 1;
+                cfg.Enabled = 0;
+                cfg.ShutdownRequested = 1;
+                _mmfView.Write(0, ref cfg);
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug(ex, "[NativeTaskbar] Error updating shared config during stop.");
+            }
+        }
+
+        if (_hookHandle != IntPtr.Zero)
+        {
+            UnhookWindowsHookEx(_hookHandle);
+            _hookHandle = IntPtr.Zero;
+        }
+
+        if (_mmfView != null)
+        {
+            try
+            {
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 200)
+                {
+                    _mmfView.Read(0, out FfntSharedConfig cfg);
+                    if (cfg.ActiveCallbacks <= 0)
+                    {
+                        break;
+                    }
+                    Thread.Sleep(5);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug(ex, "[NativeTaskbar] Error waiting for active callbacks during stop.");
+            }
+        }
+
+        if (_nativeModule != IntPtr.Zero)
+        {
+            FreeLibrary(_nativeModule);
+            _nativeModule = IntPtr.Zero;
+        }
+
+        _mmfView?.Dispose();
+        _mmfView = null;
+        _mmf?.Dispose();
+        _mmf = null;
+
+        _ipcSource?.Dispose();
+        _ipcSource = null;
+    }
+
+    private void EnsureIpcWindow()
+    {
+        if (_ipcSource != null) return;
+
+        var parameters = new HwndSourceParameters("FluentFlyoutNativeTaskbarIpc")
+        {
+            Width = 0,
+            Height = 0,
+            PositionX = 0,
+            PositionY = 0,
+            WindowStyle = 0
+        };
+
+        _ipcSource = new HwndSource(parameters);
+        _ipcSource.AddHook(IpcWndProc);
+    }
+
+    private IntPtr IpcWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmFfntQueryMiddleDown)
+        {
+            handled = true;
+            Point pt = UnpackPoint(wParam);
+            try
+            {
+                return _onQueryMiddleDown(pt) ? new IntPtr(ResultIntercept) : new IntPtr(ResultPassThrough);
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug(ex, "[NativeTaskbar] Error handling middle-down query.");
+                return new IntPtr(ResultPassThrough);
+            }
+        }
+
+        if (msg == WmFfntExecMiddleUp)
+        {
+            handled = true;
+            Point pt = UnpackPoint(wParam);
+            try
+            {
+                _onExecMiddleUp(pt);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "[NativeTaskbar] Error executing middle-up action.");
+            }
+            return IntPtr.Zero;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private static Point UnpackPoint(IntPtr packed)
+    {
+        int raw = unchecked((int)packed.ToInt64());
+        short x = unchecked((short)(raw & 0xFFFF));
+        short y = unchecked((short)((raw >> 16) & 0xFFFF));
+        return new Point(x, y);
+    }
+
+    private static bool IsValidPeX64(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var br = new BinaryReader(fs);
+            if (fs.Length < 64) return false;
+            if (br.ReadUInt16() != 0x5A4D) return false; // MZ
+            fs.Seek(0x3C, SeekOrigin.Begin);
+            int peOffset = br.ReadInt32();
+            if (peOffset < 0 || peOffset + 6 > fs.Length) return false;
+            fs.Seek(peOffset, SeekOrigin.Begin);
+            if (br.ReadUInt32() != 0x00004550) return false; // PE\0\0
+            ushort machine = br.ReadUInt16();
+            return machine == 0x8664; // IMAGE_FILE_MACHINE_AMD64
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "[NativeTaskbar] Error validating x64 PE header.");
+            return false;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_isDisposed) return;
+        _isDisposed = true;
+        Stop();
+    }
+}

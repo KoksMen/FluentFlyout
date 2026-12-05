@@ -334,6 +334,7 @@
     <!-- Volume Mixer Enhancements & Hotkeys -->
     <system:String x:Key="PlaybackDeviceText">Устройство вывода</system:String>
     <system:String x:Key="RecordingDeviceText">Устройство ввода</system:String>
+    <system:String x:Key="AudioDeviceSwitchFailedText">Не удалось переключить аудиоустройство. Возвращено активное системное устройство.</system:String>
     <system:String x:Key="MicrophoneText">Микрофон</system:String>
     <system:String x:Key="MicrophoneMutedText">Микрофон выключен</system:String>
     <system:String x:Key="MicrophoneUnmutedText">Микрофон включен</system:String>

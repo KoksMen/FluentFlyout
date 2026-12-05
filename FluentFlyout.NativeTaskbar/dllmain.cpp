@@ -1,0 +1,245 @@
+// Copyright (c) 2024-2026 The FluentFlyout Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "FluentFlyout.NativeTaskbar.h"
+#include <wchar.h>
+
+namespace
+{
+    HMODULE g_hModule = nullptr;
+    HANDLE g_hMapFile = nullptr;
+    FfntSharedConfig* g_pConfig = nullptr;
+    HANDLE g_hWatchdogThread = nullptr;
+    HANDLE g_hShutdownEvent = nullptr;
+    INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
+
+    // Per-gesture state on the Explorer UI thread
+    bool g_interceptedMiddleDown = false;
+
+    void CleanupSharedState()
+    {
+        if (g_pConfig != nullptr)
+        {
+            UnmapViewOfFile(g_pConfig);
+            g_pConfig = nullptr;
+        }
+        if (g_hMapFile != nullptr)
+        {
+            CloseHandle(g_hMapFile);
+            g_hMapFile = nullptr;
+        }
+    }
+
+    bool EnsureSharedConfigLoaded()
+    {
+        if (g_pConfig != nullptr)
+        {
+            return true;
+        }
+
+        wchar_t mapName[128] = {};
+        swprintf_s(mapName, L"%ls%lu", FFNT_SHARED_MEM_PREFIX, GetCurrentProcessId());
+
+        HANDLE hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mapName);
+        if (hMap == nullptr)
+        {
+            return false;
+        }
+
+        auto* pCfg = static_cast<FfntSharedConfig*>(
+            MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(FfntSharedConfig)));
+        if (pCfg == nullptr)
+        {
+            CloseHandle(hMap);
+            return false;
+        }
+
+        if (pCfg->contractVersion != FFNT_CONTRACT_VERSION)
+        {
+            UnmapViewOfFile(pCfg);
+            CloseHandle(hMap);
+            return false;
+        }
+
+        g_hMapFile = hMap;
+        g_pConfig = pCfg;
+        return true;
+    }
+
+    DWORD WINAPI WatchdogThreadProc(LPVOID)
+    {
+        if (!EnsureSharedConfigLoaded() || g_pConfig == nullptr)
+        {
+            return 0;
+        }
+
+        DWORD hostPid = g_pConfig->hostProcessId;
+        if (hostPid == 0)
+        {
+            return 0;
+        }
+
+        HANDLE hHost = OpenProcess(SYNCHRONIZE, FALSE, hostPid);
+        if (hHost == nullptr)
+        {
+            // Host already gone -> fail-open immediately
+            InterlockedExchange(&g_pConfig->failOpen, 1);
+            InterlockedExchange(&g_pConfig->enabled, 0);
+            return 0;
+        }
+
+        HANDLE waitHandles[2] = { hHost, g_hShutdownEvent };
+        DWORD count = g_hShutdownEvent != nullptr ? 2 : 1;
+        WaitForMultipleObjects(count, waitHandles, FALSE, INFINITE);
+
+        // Host exited or shutdown requested: enforce fail-open
+        if (g_pConfig != nullptr)
+        {
+            InterlockedExchange(&g_pConfig->failOpen, 1);
+            InterlockedExchange(&g_pConfig->enabled, 0);
+        }
+
+        CloseHandle(hHost);
+        return 0;
+    }
+
+    BOOL CALLBACK InitWatchdogOnce(PINIT_ONCE, PVOID, PVOID*)
+    {
+        if (!EnsureSharedConfigLoaded())
+        {
+            return TRUE;
+        }
+
+        g_hShutdownEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        g_hWatchdogThread = CreateThread(nullptr, 0, WatchdogThreadProc, nullptr, 0, nullptr);
+        return TRUE;
+    }
+}
+
+extern "C" uint32_t __stdcall FFNT_GetContractVersion()
+{
+    return FFNT_CONTRACT_VERSION;
+}
+
+extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode != HC_ACTION || wParam != PM_REMOVE || lParam == 0)
+    {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+
+    InitOnceExecuteOnce(&g_initOnce, InitWatchdogOnce, nullptr, nullptr);
+
+    FfntSharedConfig* pConfig = g_pConfig;
+    if (pConfig != nullptr)
+    {
+        InterlockedIncrement(&pConfig->activeCallbacks);
+    }
+
+    MSG* pMsg = reinterpret_cast<MSG*>(lParam);
+    bool shouldPassThrough = true;
+
+    if (pConfig != nullptr)
+    {
+        HWND ipcHwnd = reinterpret_cast<HWND>(pConfig->ipcWindowHandle);
+        if (ipcHwnd != nullptr && IsWindow(ipcHwnd))
+        {
+            bool isMiddleDown = (pMsg->message == WM_MBUTTONDOWN);
+            bool isMiddleUp = (pMsg->message == WM_MBUTTONUP);
+
+            if (!isMiddleDown && !isMiddleUp && (pMsg->message == WM_POINTERDOWN || pMsg->message == WM_POINTERUP))
+            {
+                UINT32 pointerId = GET_POINTERID_WPARAM(pMsg->wParam);
+                POINTER_INFO pi = {};
+                if (GetPointerInfo(pointerId, &pi))
+                {
+                    if (pMsg->message == WM_POINTERDOWN && pi.ButtonChangeType == POINTER_CHANGE_THIRDBUTTON_DOWN)
+                    {
+                        isMiddleDown = true;
+                    }
+                    else if (pMsg->message == WM_POINTERUP && pi.ButtonChangeType == POINTER_CHANGE_THIRDBUTTON_UP)
+                    {
+                        isMiddleUp = true;
+                    }
+                }
+            }
+
+            if (isMiddleUp && g_interceptedMiddleDown)
+            {
+                g_interceptedMiddleDown = false;
+                POINT pt = pMsg->pt;
+                LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
+                PostMessageW(ipcHwnd, WM_FFNT_EXEC_MIDDLE_UP, static_cast<WPARAM>(packedPt), reinterpret_cast<LPARAM>(pMsg->hwnd));
+                pMsg->message = WM_NULL;
+                shouldPassThrough = false;
+            }
+            else if (isMiddleDown &&
+                     InterlockedCompareExchange(&pConfig->enabled, 0, 0) == 1 &&
+                     InterlockedCompareExchange(&pConfig->failOpen, 0, 0) == 0 &&
+                     InterlockedCompareExchange(&pConfig->shutdownRequested, 0, 0) == 0)
+            {
+                POINT pt = pMsg->pt;
+                LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
+                DWORD_PTR result = FFNT_RESULT_PASS_THROUGH;
+
+                LRESULT sent = SendMessageTimeoutW(
+                    ipcHwnd,
+                    WM_FFNT_QUERY_MIDDLE_DOWN,
+                    static_cast<WPARAM>(packedPt),
+                    reinterpret_cast<LPARAM>(pMsg->hwnd),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    250,
+                    &result);
+
+                if (sent != 0 && result == FFNT_RESULT_INTERCEPT)
+                {
+                    g_interceptedMiddleDown = true;
+                    pMsg->message = WM_NULL;
+                    shouldPassThrough = false;
+                }
+                else
+                {
+                    g_interceptedMiddleDown = false;
+                }
+            }
+        }
+        else
+        {
+            g_interceptedMiddleDown = false;
+        }
+    }
+    else
+    {
+        g_interceptedMiddleDown = false;
+    }
+
+    if (pConfig != nullptr)
+    {
+        InterlockedDecrement(&pConfig->activeCallbacks);
+    }
+
+    if (!shouldPassThrough)
+    {
+        return 0;
+    }
+
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID)
+{
+    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
+    {
+        g_hModule = hModule;
+        DisableThreadLibraryCalls(hModule);
+    }
+    else if (ul_reason_for_call == DLL_PROCESS_DETACH)
+    {
+        if (g_hShutdownEvent != nullptr)
+        {
+            SetEvent(g_hShutdownEvent);
+        }
+        CleanupSharedState();
+    }
+    return TRUE;
+}
