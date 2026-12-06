@@ -709,6 +709,7 @@ public partial class MainWindow : MicaWindow
     private string? _manuallySelectedSessionId = null;
     private string? _pinnedSessionId = null;
     private string? _lastStartedPlayingSessionId = null;
+    private string? _displayedWidgetSessionId = null;
 
     /// <summary>
     /// Whether a media session is currently pinned (shared between Player and Widget).
@@ -960,11 +961,15 @@ public partial class MainWindow : MicaWindow
 
 
     public MediaSession? GetActiveWidgetMediaSession()
-
     {
+        if (!string.IsNullOrEmpty(_displayedWidgetSessionId))
+        {
+            var displayed = GetValidMediaSessions().FirstOrDefault(s => s.Id == _displayedWidgetSessionId);
+            if (displayed != null)
+                return displayed;
+        }
 
         return GetActiveMediaSession();
-
     }
 
 
@@ -1852,51 +1857,35 @@ public partial class MainWindow : MicaWindow
 
         {
 
-            // Fast session lookup - no COM, pure in-memory dict lookup
-
-            var validSessions = GetValidMediaSessions();
-
-            MediaSession? activeSession = null;
-
-            if (!string.IsNullOrEmpty(_manuallySelectedSessionId))
-
-                activeSession = validSessions.FirstOrDefault(s => s.Id == _manuallySelectedSessionId);
-
-            activeSession ??= validSessions.FirstOrDefault();
-
-
-
-            if (!mediaManager.IsStarted || activeSession?.ControlSession == null)
-
+            if (!mediaManager.IsStarted)
             {
-
+                _displayedWidgetSessionId = null;
                 IsMediaPlaying = false;
-
                 taskbarWindow?.UpdateUi("-", "-", null, GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed);
-
                 return;
-
             }
 
-
-
-            var controlSession = activeSession.ControlSession;
-
-
-
-            // Move ALL COM calls to thread pool - UI thread stays fully responsive
-
-            var (songInfo, playbackInfo) = await Task.Run(async () =>
-
+            // Resolve active session and perform ALL COM calls on thread pool - UI thread stays fully responsive
+            var (activeSession, songInfo, playbackInfo) = await Task.Run(async () =>
             {
+                var session = GetActiveMediaSession();
+                if (session?.ControlSession == null)
+                    return (session, null, null);
 
-                var props = await controlSession.TryGetMediaPropertiesAsync().AsTask();
-
-                var pbInfo = controlSession.GetPlaybackInfo();
-
-                return (props, pbInfo);
-
+                var props = await session.ControlSession.TryGetMediaPropertiesAsync().AsTask();
+                var pbInfo = session.ControlSession.GetPlaybackInfo();
+                return (session, props, pbInfo);
             });
+
+            if (activeSession?.ControlSession == null)
+            {
+                _displayedWidgetSessionId = null;
+                IsMediaPlaying = false;
+                taskbarWindow?.UpdateUi("-", "-", null, GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed);
+                return;
+            }
+
+            _displayedWidgetSessionId = activeSession.Id;
 
 
 
@@ -2331,6 +2320,11 @@ public partial class MainWindow : MicaWindow
         Logger.Debug("Session closed: " + (mediaSession.Id).ToString());
 
 #endif
+
+        if (_manuallySelectedSessionId == mediaSession.Id)
+            _manuallySelectedSessionId = null;
+        if (_displayedWidgetSessionId == mediaSession.Id)
+            _displayedWidgetSessionId = null;
 
         UpdateTaskbar();
 
