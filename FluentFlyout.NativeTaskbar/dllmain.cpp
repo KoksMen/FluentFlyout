@@ -10,6 +10,7 @@ namespace
     HANDLE g_hMapFile = nullptr;
     FfntSharedConfig* g_pConfig = nullptr;
     HANDLE g_hWatchdogThread = nullptr;
+    DWORD g_watchdogThreadId = 0;
     HANDLE g_hShutdownEvent = nullptr;
     INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 
@@ -98,9 +99,27 @@ namespace
             InterlockedExchange(&g_pConfig->failOpen, 1);
             InterlockedExchange(&g_pConfig->enabled, 0);
             InterlockedExchange(&g_pConfig->shutdownRequested, 1);
+
+            for (int i = 0; i < 40 && InterlockedCompareExchange(&g_pConfig->activeCallbacks, 0, 0) > 0; ++i)
+            {
+                Sleep(5);
+            }
         }
 
+        CleanupSharedState();
         CloseHandle(hHost);
+
+        if (g_hShutdownEvent != nullptr)
+        {
+            CloseHandle(g_hShutdownEvent);
+            g_hShutdownEvent = nullptr;
+        }
+
+        if (g_hModule != nullptr)
+        {
+            FreeLibraryAndExitThread(g_hModule, 0);
+        }
+
         return 0;
     }
 
@@ -111,8 +130,10 @@ namespace
             return TRUE;
         }
 
-        g_hShutdownEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        g_hWatchdogThread = CreateThread(nullptr, 0, WatchdogThreadProc, nullptr, 0, nullptr);
+        wchar_t eventName[128] = {};
+        swprintf_s(eventName, L"%ls%lu", FFNT_SHUTDOWN_EVENT_PREFIX, GetCurrentProcessId());
+        g_hShutdownEvent = CreateEventW(nullptr, TRUE, FALSE, eventName);
+        g_hWatchdogThread = CreateThread(nullptr, 0, WatchdogThreadProc, nullptr, 0, &g_watchdogThreadId);
         return TRUE;
     }
 }
@@ -273,7 +294,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpvReser
         }
         if (g_hWatchdogThread != nullptr)
         {
-            if (lpvReserved == nullptr)
+            if (lpvReserved == nullptr && GetCurrentThreadId() != g_watchdogThreadId)
             {
                 WaitForSingleObject(g_hWatchdogThread, 200);
             }

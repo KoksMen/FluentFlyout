@@ -24,6 +24,7 @@ public sealed partial class NativeTaskbarBridge : IDisposable
     private const int ResultIntercept = 1;
     private const string DllFileName = "FluentFlyout.NativeTaskbar.dll";
     private const string SharedMemPrefix = @"Local\FluentFlyout_NativeTaskbar_";
+    private const string ShutdownEventPrefix = @"Local\FluentFlyout_NativeTaskbar_Shutdown_";
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct FfntSharedConfig
@@ -76,6 +77,7 @@ public sealed partial class NativeTaskbarBridge : IDisposable
     private HwndSource? _ipcSource;
     private MemoryMappedFile? _mmf;
     private MemoryMappedViewAccessor? _mmfView;
+    private EventWaitHandle? _shutdownEvent;
     private IntPtr _nativeModule;
     private IntPtr _hookHandle;
     private bool _isDisposed;
@@ -260,6 +262,10 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             _mmf = MemoryMappedFile.CreateOrOpen(mapName, Marshal.SizeOf<FfntSharedConfig>());
             _mmfView = _mmf.CreateViewAccessor(0, Marshal.SizeOf<FfntSharedConfig>());
 
+            string shutdownEventName = $"{ShutdownEventPrefix}{explorerPid}";
+            _shutdownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, shutdownEventName);
+            _shutdownEvent.Reset();
+
             var cfg = new FfntSharedConfig
             {
                 ContractVersion = ContractVersion,
@@ -361,6 +367,20 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             {
                 Logger.Debug(ex, "[NativeTaskbar] Error waiting for active callbacks during stop.");
             }
+        }
+
+        if (_shutdownEvent != null)
+        {
+            try
+            {
+                _shutdownEvent.Set();
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug(ex, "[NativeTaskbar] Error signaling shutdown event during stop.");
+            }
+            _shutdownEvent.Dispose();
+            _shutdownEvent = null;
         }
 
         if (_nativeModule != IntPtr.Zero)

@@ -4628,6 +4628,8 @@ public partial class MainWindow : MicaWindow
             // dispose managed resources
 
             _positionTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            _taskbarAppVolumeService?.Stop();
+            FluentFlyoutWPF.Classes.Services.NativeTaskbarBridge.PrepareAllForShutdown();
 
             _positionTimer?.Dispose();
 

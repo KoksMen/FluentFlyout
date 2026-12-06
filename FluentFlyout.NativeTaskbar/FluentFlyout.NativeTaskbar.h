@@ -21,6 +21,7 @@
 
 // Shared state name format: Local\FluentFlyout_NativeTaskbar_<pid>
 #define FFNT_SHARED_MEM_PREFIX L"Local\\FluentFlyout_NativeTaskbar_"
+#define FFNT_SHUTDOWN_EVENT_PREFIX L"Local\\FluentFlyout_NativeTaskbar_Shutdown_"
 
 #pragma pack(push, 1)
 struct FfntSharedConfig
