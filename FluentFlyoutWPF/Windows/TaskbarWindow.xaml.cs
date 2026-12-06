@@ -65,6 +65,7 @@ public partial class TaskbarWindow : Window
     public TaskbarWindow()
     {
         WindowHelper.SetNoActivate(this);
+        WindowHelper.HideFromTaskSwitcher(this);
         InitializeComponent();
         WindowHelper.SetTopmost(this);
 

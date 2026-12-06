@@ -209,6 +209,7 @@ public partial class MainWindow : MicaWindow
         DataContext = SettingsManager.Current;
 
         WindowHelper.SetNoActivate(this); // prevents some fullscreen apps from minimizing
+        WindowHelper.HideFromTaskSwitcher(this);
 
         InitializeComponent();
 
