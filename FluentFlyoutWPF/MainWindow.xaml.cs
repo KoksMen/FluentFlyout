@@ -420,7 +420,25 @@ public partial class MainWindow : MicaWindow
                 }
                 else
                 {
-                    _taskbarAppVolumeService?.StopNativeMiddleClickMute();
+                    _taskbarAppVolumeService?.SyncNativeFeatures();
+                }
+            }
+            else if (e.PropertyName == nameof(UserSettings.TaskbarVolumeIconScrollEnabled))
+            {
+                if (SettingsManager.Current.TaskbarVolumeIconScrollEnabled)
+                {
+                    if (NativeTaskbarBridge.IsSafeModeRequested())
+                    {
+                        Logger.Info("Safe mode active (--safe-mode); preserving TaskbarVolumeIconScrollEnabled for next normal launch.");
+                    }
+                    else if (_taskbarAppVolumeService == null || !_taskbarAppVolumeService.StartNativeMiddleClickMute())
+                    {
+                        SettingsManager.Current.TaskbarVolumeIconScrollEnabled = false;
+                    }
+                }
+                else
+                {
+                    _taskbarAppVolumeService?.SyncNativeFeatures();
                 }
             }
         };

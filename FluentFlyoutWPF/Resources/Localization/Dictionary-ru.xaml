@@ -346,6 +346,8 @@
     <system:String x:Key="TaskbarAppMiddleClickMuteWarningTitle">Заменить стандартный средний клик Windows?</system:String>
     <system:String x:Key="TaskbarAppMiddleClickMuteWarningMessage">Обычно средний клик по значку приложения на панели задач открывает новое окно. Включение этой функции заменит стандартное действие на переключение звука (mute) аудиосессий приложения.</system:String>
     <system:String x:Key="TaskbarAppVolumeScrollDescription">Прокрутка колёсиком мыши по значку любого приложения на панели задач изменяет его громкость</system:String>
+    <system:String x:Key="TaskbarVolumeIconScrollTitle">Прокрутка над системным значком громкости</system:String>
+    <system:String x:Key="TaskbarVolumeIconScrollDescription">Прокрутка колёсиком мыши над оригинальным значком динамика Windows на панели задач изменяет общую громкость</system:String>
     <system:String x:Key="VolumeMixerDeviceSelectorTitle">Выбор аудиоустройств в микшере</system:String>
     <system:String x:Key="VolumeMixerDeviceSelectorDescription">Отображать выпадающие списки устройств воспроизведения и записи звука</system:String>
     <system:String x:Key="VolumeMixerMicrophoneControlTitle">Управление микрофоном в микшере</system:String>

@@ -131,7 +131,10 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        _nativeBridge ??= new NativeTaskbarBridge(OnQueryMiddleDown, OnExecMiddleUp);
+        _nativeBridge ??= new NativeTaskbarBridge(OnQueryMiddleDown, OnExecMiddleUp, OnQueryWheel);
+        _nativeBridge.SetFeatureFlags(
+            SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled,
+            SettingsManager.Current.TaskbarVolumeIconScrollEnabled);
         if (_nativeBridge.IsActive) return true;
 
         SettingsManager.Current.NativeSessionInProgress = true;
@@ -173,9 +176,30 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         }
     }
 
+    public void SyncNativeFeatures()
+    {
+        bool middleClick = SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled;
+        bool wheel = SettingsManager.Current.TaskbarVolumeIconScrollEnabled;
+
+        if (!middleClick && !wheel)
+        {
+            StopNativeMiddleClickMute();
+            return;
+        }
+
+        if (_nativeBridge?.IsActive == true)
+        {
+            _nativeBridge.SetFeatureFlags(middleClick, wheel);
+        }
+        else
+        {
+            StartNativeMiddleClickMute();
+        }
+    }
+
     public void HandleStartupNativeMiddleClickMute()
     {
-        if (_isDisposed || !SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
+        if (_isDisposed || (!SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled && !SettingsManager.Current.TaskbarVolumeIconScrollEnabled))
         {
             return;
         }
@@ -201,13 +225,14 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         if (!StartNativeMiddleClickMute())
         {
             SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled = false;
+            SettingsManager.Current.TaskbarVolumeIconScrollEnabled = false;
             SettingsManager.SaveSettings();
         }
     }
 
     public void HandleExplorerRestart()
     {
-        if (_isDisposed || !SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
+        if (_isDisposed || (!SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled && !SettingsManager.Current.TaskbarVolumeIconScrollEnabled))
         {
             return;
         }
@@ -310,11 +335,18 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         if (nCode >= 0 && wParam == (IntPtr)WM_MOUSEWHEEL)
         {
+            var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            short delta = (short)((hookStruct.mouseData >> 16) & 0xffff);
+
+            if (SettingsManager.Current.TaskbarVolumeIconScrollEnabled &&
+                (_nativeBridge?.IsActive == true) &&
+                OnQueryWheel(new Point(hookStruct.pt.X, hookStruct.pt.Y), delta))
+            {
+                return (IntPtr)1;
+            }
+
             if (SettingsManager.Current.TaskbarAppVolumeScrollEnabled)
             {
-                var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                short delta = (short)((hookStruct.mouseData >> 16) & 0xffff);
-
                 if (HandleTaskbarScroll(hookStruct.pt, delta))
                 {
                     // Swallowed: prevent Windows default scroll behavior
@@ -719,6 +751,211 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         _pendingMiddleClickBounds = anchorRect;
         _pendingMiddleClickTaskbarHwnd = taskbarHwnd;
         return true;
+    }
+
+    private Rect _cachedVolumeIconRect = Rect.Empty;
+    private DateTime _cachedVolumeIconRectUtc = DateTime.MinValue;
+
+    private bool OnQueryWheel(Point screenPoint, int delta)
+    {
+        if (!SettingsManager.Current.TaskbarVolumeIconScrollEnabled || delta == 0)
+        {
+            return false;
+        }
+
+        IntPtr taskbarHwnd = GetTaskbarWindowAtPoint(screenPoint);
+        if (taskbarHwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        bool isCachedVolumeIcon = _cachedVolumeIconRect != Rect.Empty &&
+                                  (DateTime.UtcNow - _cachedVolumeIconRectUtc).TotalSeconds < 5 &&
+                                  _cachedVolumeIconRect.Contains(screenPoint);
+
+        if (!isCachedVolumeIcon)
+        {
+            if (TryGetSystemVolumeIconBounds(screenPoint, taskbarHwnd, out Rect bounds))
+            {
+                _cachedVolumeIconRect = bounds;
+                _cachedVolumeIconRectUtc = DateTime.UtcNow;
+                isCachedVolumeIcon = true;
+            }
+            else
+            {
+                _cachedVolumeIconRect = Rect.Empty;
+            }
+        }
+
+        if (!isCachedVolumeIcon)
+        {
+            return false;
+        }
+
+        Logger.Debug($"[TaskbarVolumeIconScroll] Adjusting master volume at ({screenPoint.X}, {screenPoint.Y}), delta={delta}.");
+        _mainWindow.AdjustMasterVolumeFromWheel(delta);
+        return true;
+    }
+
+    private static IntPtr GetTaskbarWindowAtPoint(Point screenPoint)
+    {
+        try
+        {
+            IntPtr hwnd = WindowFromPoint(new POINT
+            {
+                X = (int)Math.Round(screenPoint.X),
+                Y = (int)Math.Round(screenPoint.Y)
+            });
+
+            if (hwnd == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+
+            IntPtr rootHwnd = GetAncestor(hwnd, 2); // GA_ROOT
+            if (rootHwnd == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+
+            var classNameSb = new System.Text.StringBuilder(256);
+            int classLen = GetClassName(rootHwnd, classNameSb, classNameSb.Capacity);
+            string rootClass = classLen > 0 ? classNameSb.ToString(0, classLen) : string.Empty;
+            if (string.Equals(rootClass, "Shell_TrayWnd", StringComparison.Ordinal) ||
+                string.Equals(rootClass, "Shell_SecondaryTrayWnd", StringComparison.Ordinal))
+            {
+                return rootHwnd;
+            }
+
+            return IntPtr.Zero;
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
+    private static bool IsMatchingVolumeElement(AutomationElement element, out Rect matchedRect)
+    {
+        matchedRect = Rect.Empty;
+        try
+        {
+            var current = element.Current;
+            Rect rect = current.BoundingRectangle;
+            if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0 || rect.Width > 240 || rect.Height > 120)
+            {
+                return false;
+            }
+
+            string automationId = current.AutomationId ?? string.Empty;
+            string name = current.Name ?? string.Empty;
+
+            if (automationId.Equals("Volume", StringComparison.OrdinalIgnoreCase) ||
+                automationId.Equals("Audio", StringComparison.OrdinalIgnoreCase))
+            {
+                matchedRect = rect;
+                return true;
+            }
+
+            if (!ContainsAny(name, "clock", "часы", "time", "время", "date", "дата", "notification", "уведомления", "language", "язык", "keyboard", "раскладка") &&
+                ContainsAny(name,
+                    "volume", "speaker", "audio", "sound", "headphones", "muted",
+                    "громкость", "динамик", "звук", "аудио", "наушники", "без звука", "том"))
+            {
+                matchedRect = rect;
+                return true;
+            }
+        }
+        catch
+        {
+            // Ignore transient UIA element access failures
+        }
+
+        return false;
+    }
+
+    private static bool TryGetSystemVolumeIconBounds(Point screenPoint, IntPtr taskbarHwnd, out Rect bounds)
+    {
+        bounds = Rect.Empty;
+        try
+        {
+            // Strategy 1: FromPoint with RawViewWalker traversal
+            AutomationElement? element = AutomationElement.FromPoint(screenPoint);
+            if (element != null)
+            {
+                AutomationElement? currentElement = element;
+                for (int depth = 0; depth < 10 && currentElement != null; depth++)
+                {
+                    if (IsMatchingVolumeElement(currentElement, out Rect rect))
+                    {
+                        Logger.Debug($"[TaskbarVolumeIconScroll] Matched via FromPoint depth={depth}: Name='{currentElement.Current.Name}', Rect={rect}");
+                        bounds = rect;
+                        return true;
+                    }
+
+                    currentElement = TreeWalker.RawViewWalker.GetParent(currentElement);
+                }
+            }
+
+            // Strategy 2: Taskbar descendants bounding box hit-test (same proven fallback as ResolveTaskbarElement)
+            AutomationElement? root = AutomationElement.FromHandle(taskbarHwnd);
+            if (root != null)
+            {
+                var candidates = root.FindAll(
+                    TreeScope.Descendants,
+                    new OrCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)
+                    )
+                );
+
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    AutomationElement candidate = candidates[i];
+                    try
+                    {
+                        Rect rect = candidate.Current.BoundingRectangle;
+                        if (!rect.IsEmpty && rect.Contains(screenPoint) && IsMatchingVolumeElement(candidate, out Rect matchedRect))
+                        {
+                            Logger.Debug($"[TaskbarVolumeIconScroll] Matched via Descendants hit-test: Name='{candidate.Current.Name}', Rect={matchedRect}");
+                            bounds = matchedRect;
+                            return true;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore stale UIA child element
+                    }
+                }
+            }
+
+            Logger.Debug($"[TaskbarVolumeIconScroll] No matching volume icon element found at ({screenPoint.X}, {screenPoint.Y}).");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn(ex, "[TaskbarVolumeIconScroll] Error hit-testing system volume icon.");
+            return false;
+        }
+    }
+
+    private static bool ContainsAny(string text, params string[] keywords)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        foreach (string keyword in keywords)
+        {
+            if (text.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void OnExecMiddleUp(Point screenPoint)

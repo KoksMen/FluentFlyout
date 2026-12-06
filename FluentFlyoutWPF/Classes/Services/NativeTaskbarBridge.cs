@@ -15,10 +15,11 @@ public sealed partial class NativeTaskbarBridge : IDisposable
 {
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
-    private const uint ContractVersion = 1;
+    private const uint ContractVersion = 2;
     private const int WhGetMessage = 3;
     private const int WmFfntQueryMiddleDown = 0x8000 + 0x401;
     private const int WmFfntExecMiddleUp = 0x8000 + 0x402;
+    private const int WmFfntQueryWheel = 0x8000 + 0x403;
     private const int ResultPassThrough = 0;
     private const int ResultIntercept = 1;
     private const string DllFileName = "FluentFlyout.NativeTaskbar.dll";
@@ -31,6 +32,7 @@ public sealed partial class NativeTaskbarBridge : IDisposable
         public uint HostProcessId;
         public ulong IpcWindowHandle;
         public int Enabled;
+        public int WheelEnabled;
         public int FailOpen;
         public int ShutdownRequested;
         public int ActiveCallbacks;
@@ -62,8 +64,14 @@ public sealed partial class NativeTaskbarBridge : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate uint GetContractVersionDelegate();
 
+    private static readonly object ActiveInstancesLock = new();
+    private static readonly List<WeakReference<NativeTaskbarBridge>> ActiveInstances = new();
+
     private readonly Func<Point, bool> _onQueryMiddleDown;
     private readonly Action<Point> _onExecMiddleUp;
+    private readonly Func<Point, int, bool>? _onQueryWheel;
+    private bool _middleClickEnabled = true;
+    private bool _wheelEnabled;
 
     private HwndSource? _ipcSource;
     private MemoryMappedFile? _mmf;
@@ -75,10 +83,52 @@ public sealed partial class NativeTaskbarBridge : IDisposable
     public bool IsActive => _hookHandle != IntPtr.Zero;
     public string? LastErrorReason { get; private set; }
 
-    public NativeTaskbarBridge(Func<Point, bool> onQueryMiddleDown, Action<Point> onExecMiddleUp)
+    public NativeTaskbarBridge(
+        Func<Point, bool> onQueryMiddleDown,
+        Action<Point> onExecMiddleUp,
+        Func<Point, int, bool>? onQueryWheel = null)
     {
         _onQueryMiddleDown = onQueryMiddleDown;
         _onExecMiddleUp = onExecMiddleUp;
+        _onQueryWheel = onQueryWheel;
+        lock (ActiveInstancesLock)
+        {
+            ActiveInstances.Add(new WeakReference<NativeTaskbarBridge>(this));
+        }
+    }
+
+    /// <summary>
+    /// Transitions all active native taskbar bridges to fail-open, restores handlers, and unloads the native DLL.
+    /// </summary>
+    public static void PrepareAllForShutdown()
+    {
+        List<NativeTaskbarBridge> toStop = new();
+        lock (ActiveInstancesLock)
+        {
+            for (int i = ActiveInstances.Count - 1; i >= 0; i--)
+            {
+                if (ActiveInstances[i].TryGetTarget(out var bridge))
+                {
+                    toStop.Add(bridge);
+                }
+                else
+                {
+                    ActiveInstances.RemoveAt(i);
+                }
+            }
+        }
+
+        foreach (var bridge in toStop)
+        {
+            try
+            {
+                bridge.Stop();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn(ex, "[NativeTaskbar] Error stopping bridge during shutdown preparation.");
+            }
+        }
     }
 
     public static bool IsSafeModeRequested()
@@ -215,7 +265,8 @@ public sealed partial class NativeTaskbarBridge : IDisposable
                 ContractVersion = ContractVersion,
                 HostProcessId = (uint)Environment.ProcessId,
                 IpcWindowHandle = (ulong)_ipcSource!.Handle.ToInt64(),
-                Enabled = 1,
+                Enabled = _middleClickEnabled ? 1 : 0,
+                WheelEnabled = _wheelEnabled ? 1 : 0,
                 FailOpen = 0,
                 ShutdownRequested = 0,
                 ActiveCallbacks = 0
@@ -243,6 +294,29 @@ public sealed partial class NativeTaskbarBridge : IDisposable
         }
     }
 
+    public void SetFeatureFlags(bool middleClickEnabled, bool wheelEnabled)
+    {
+        _middleClickEnabled = middleClickEnabled;
+        _wheelEnabled = wheelEnabled;
+
+        if (_mmfView == null)
+        {
+            return;
+        }
+
+        try
+        {
+            _mmfView.Read(0, out FfntSharedConfig cfg);
+            cfg.Enabled = middleClickEnabled ? 1 : 0;
+            cfg.WheelEnabled = wheelEnabled ? 1 : 0;
+            _mmfView.Write(0, ref cfg);
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "[NativeTaskbar] Error updating feature flags.");
+        }
+    }
+
     public void Stop()
     {
         if (_mmfView != null)
@@ -252,6 +326,7 @@ public sealed partial class NativeTaskbarBridge : IDisposable
                 _mmfView.Read(0, out FfntSharedConfig cfg);
                 cfg.FailOpen = 1;
                 cfg.Enabled = 0;
+                cfg.WheelEnabled = 0;
                 cfg.ShutdownRequested = 1;
                 _mmfView.Write(0, ref cfg);
             }
@@ -352,6 +427,23 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             return IntPtr.Zero;
         }
 
+        if (msg == WmFfntQueryWheel)
+        {
+            handled = true;
+            Point pt = UnpackPoint(wParam);
+            int delta = unchecked((short)(lParam.ToInt64() & 0xFFFF));
+            bool intercept = false;
+            try
+            {
+                intercept = _onQueryWheel?.Invoke(pt, delta) ?? false;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "[NativeTaskbar] Error querying wheel target.");
+            }
+            return new IntPtr(intercept ? ResultIntercept : ResultPassThrough);
+        }
+
         return IntPtr.Zero;
     }
 
@@ -363,7 +455,7 @@ public sealed partial class NativeTaskbarBridge : IDisposable
         return new Point(x, y);
     }
 
-    private static bool IsValidPeX64(string path)
+    internal static bool IsValidPeX64(string path)
     {
         try
         {

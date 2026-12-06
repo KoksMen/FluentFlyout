@@ -6,13 +6,14 @@
 #include <windows.h>
 #include <cstdint>
 
-#define FFNT_CONTRACT_VERSION 1u
+#define FFNT_CONTRACT_VERSION 2u
 
 // Custom window messages sent from NativeTaskbar DLL to FluentFlyout's IPC window.
 // wParam: packed screen coordinates (GET_X_LPARAM / GET_Y_LPARAM)
-// lParam: target HWND (low 32/64 bits) or gesture flags
+// lParam: target HWND (low 32/64 bits) or wheel delta
 #define WM_FFNT_QUERY_MIDDLE_DOWN (WM_APP + 0x401)
 #define WM_FFNT_EXEC_MIDDLE_UP    (WM_APP + 0x402)
+#define WM_FFNT_QUERY_WHEEL       (WM_APP + 0x403)
 
 // Return values for WM_FFNT_QUERY_MIDDLE_DOWN
 #define FFNT_RESULT_PASS_THROUGH 0
@@ -28,6 +29,7 @@ struct FfntSharedConfig
     uint32_t hostProcessId;
     uint64_t ipcWindowHandle;
     volatile LONG enabled;
+    volatile LONG wheelEnabled;
     volatile LONG failOpen;
     volatile LONG shutdownRequested;
     volatile LONG activeCallbacks;

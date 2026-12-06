@@ -178,6 +178,19 @@
                 <controls:ToggleSwitch x:Name="TaskbarAppMiddleClickMuteToggle" IsChecked="{Binding TaskbarAppMiddleClickMuteEnabled, Mode=TwoWay}" Click="TaskbarAppMiddleClickMuteToggle_Click" />
             </ui:CardControl>
 
+            <ui:CardControl x:Name="TaskbarVolumeIconScrollCard" Tag="Indexable" Icon="{ui:SymbolIcon Speaker224}" Margin="0,0,0,3">
+                <ui:CardControl.Header>
+                    <StackPanel Orientation="Vertical">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{DynamicResource TaskbarVolumeIconScrollTitle}" FontSize="14" FontWeight="Regular" VerticalAlignment="Center" />
+                            <ui:InfoBadge Value=" FORK " FontWeight="Bold" FontSize="10" Margin="6,-2,0,-2" Severity="Attention" />
+                        </StackPanel>
+                        <TextBlock Text="{DynamicResource TaskbarVolumeIconScrollDescription}" FontSize="12" Opacity="0.5" TextWrapping="Wrap" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <controls:ToggleSwitch x:Name="TaskbarVolumeIconScrollToggle" IsChecked="{Binding TaskbarVolumeIconScrollEnabled, Mode=TwoWay}" />
+            </ui:CardControl>
+
             <ui:CardControl x:Name="NativeRecoveryBehaviorCard" Tag="Indexable" Icon="{ui:SymbolIcon Shield24}" Margin="0,0,0,3">
                 <ui:CardControl.Header>
                     <StackPanel Orientation="Vertical">

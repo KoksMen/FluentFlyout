@@ -205,6 +205,31 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
                     g_interceptedMiddleDown = false;
                 }
             }
+            else if (pMsg->message == WM_MOUSEWHEEL &&
+                     InterlockedCompareExchange(&pConfig->wheelEnabled, 0, 0) == 1 &&
+                     InterlockedCompareExchange(&pConfig->failOpen, 0, 0) == 0 &&
+                     InterlockedCompareExchange(&pConfig->shutdownRequested, 0, 0) == 0)
+            {
+                POINT pt = pMsg->pt;
+                LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
+                short wheelDelta = GET_WHEEL_DELTA_WPARAM(pMsg->wParam);
+                DWORD_PTR result = FFNT_RESULT_PASS_THROUGH;
+
+                LRESULT sent = SendMessageTimeoutW(
+                    ipcHwnd,
+                    WM_FFNT_QUERY_WHEEL,
+                    static_cast<WPARAM>(packedPt),
+                    static_cast<LPARAM>(wheelDelta),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    250,
+                    &result);
+
+                if (sent != 0 && result == FFNT_RESULT_INTERCEPT)
+                {
+                    pMsg->message = WM_NULL;
+                    shouldPassThrough = false;
+                }
+            }
         }
         else
         {

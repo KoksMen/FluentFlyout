@@ -758,6 +758,12 @@ public partial class UserSettings : ObservableObject
     public partial bool TaskbarAppMiddleClickMuteEnabled { get; set; }
 
     /// <summary>
+    /// When true, scrolling the mouse wheel over the Windows taskbar volume icon adjusts master volume.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool TaskbarVolumeIconScrollEnabled { get; set; }
+
+    /// <summary>
     /// Tracks whether the user has acknowledged the first-enable warning for middle-click taskbar mute.
     /// </summary>
     [ObservableProperty]
@@ -1004,6 +1010,7 @@ public partial class UserSettings : ObservableObject
         MuteConfirmationSoundEnabled = true;
         TaskbarAppVolumeScrollEnabled = true;
         TaskbarAppMiddleClickMuteEnabled = false;
+        TaskbarVolumeIconScrollEnabled = false;
         TaskbarAppMiddleClickMuteWarningAcknowledged = false;
         NativeRecoveryBehavior = 0;
         NativeConsecutiveFailures = 0;

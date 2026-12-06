@@ -342,6 +342,8 @@ You can help contribute translations on</System:String>
     <System:String x:Key="TaskbarAppMiddleClickMuteWarningTitle">Replace Windows Middle-Click?</System:String>
     <System:String x:Key="TaskbarAppMiddleClickMuteWarningMessage">Middle-clicking an app icon on the taskbar normally opens a new window in Windows. Enabling this option replaces that behavior with muting or unmuting the app's audio sessions when audio is playing.</System:String>
     <System:String x:Key="TaskbarAppVolumeScrollDescription">Scroll the mouse wheel over any application icon on the taskbar to adjust its volume</System:String>
+    <System:String x:Key="TaskbarVolumeIconScrollTitle">Scroll Over System Volume Icon</System:String>
+    <System:String x:Key="TaskbarVolumeIconScrollDescription">Scroll the mouse wheel over the Windows taskbar volume icon to adjust master volume</System:String>
     <System:String x:Key="VolumeMixerDeviceSelectorTitle">Audio device selectors in mixer</System:String>
     <System:String x:Key="VolumeMixerDeviceSelectorDescription">Display dropdown selectors for playback and recording devices</System:String>
     <System:String x:Key="VolumeMixerMicrophoneControlTitle">Microphone controls in mixer</System:String>
