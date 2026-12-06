@@ -14,8 +14,8 @@ namespace
     HANDLE g_hShutdownEvent = nullptr;
     INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 
-    // Per-gesture state on the Explorer UI thread
-    bool g_interceptedMiddleDown = false;
+    // Per-gesture state across Explorer taskbar UI threads
+    volatile LONG g_interceptedMiddleDown = 0;
 
     void CleanupSharedState()
     {
@@ -188,9 +188,9 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
                 }
             }
 
-            if (isMiddleUp && g_interceptedMiddleDown)
+            if (isMiddleUp &&
+                InterlockedCompareExchange(&g_interceptedMiddleDown, 0, 1) == 1)
             {
-                g_interceptedMiddleDown = false;
                 POINT pt = pMsg->pt;
                 LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
                 PostMessageW(ipcHwnd, WM_FFNT_EXEC_MIDDLE_UP, static_cast<WPARAM>(packedPt), reinterpret_cast<LPARAM>(pMsg->hwnd));
@@ -217,13 +217,13 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
 
                 if (sent != 0 && result == FFNT_RESULT_INTERCEPT)
                 {
-                    g_interceptedMiddleDown = true;
+                    InterlockedExchange(&g_interceptedMiddleDown, 1);
                     pMsg->message = WM_NULL;
                     shouldPassThrough = false;
                 }
                 else
                 {
-                    g_interceptedMiddleDown = false;
+                    InterlockedExchange(&g_interceptedMiddleDown, 0);
                 }
             }
             else if (pMsg->message == WM_MOUSEWHEEL &&
@@ -254,7 +254,7 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
         }
         else
         {
-            g_interceptedMiddleDown = false;
+            InterlockedExchange(&g_interceptedMiddleDown, 0);
             // Connection broken: enforce fail-open and request shutdown
             InterlockedExchange(&pConfig->failOpen, 1);
             InterlockedExchange(&pConfig->enabled, 0);
@@ -263,7 +263,7 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
     }
     else
     {
-        g_interceptedMiddleDown = false;
+        InterlockedExchange(&g_interceptedMiddleDown, 0);
     }
 
     if (pConfig != nullptr)

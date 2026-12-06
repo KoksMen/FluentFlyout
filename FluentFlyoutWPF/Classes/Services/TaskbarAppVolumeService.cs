@@ -3,13 +3,13 @@
 
 using FluentFlyout.Classes;
 using FluentFlyout.Classes.Settings;
+using FluentFlyoutWPF.Classes.Utils;
 using FluentFlyoutWPF.Models;
 using FluentFlyoutWPF.ViewModels;
 using FluentFlyoutWPF.Windows;
 using NLog;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
@@ -28,9 +28,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
     private string? _pendingMiddleClickAppName;
     private Rect _pendingMiddleClickBounds = Rect.Empty;
     private IntPtr _pendingMiddleClickTaskbarHwnd;
-    private const int WmMButtonDown = 0x0207;
-    private const int WmMButtonUp = 0x0208;
-    private bool _interceptedMiddleDown;
+    private ExplorerTaskbarInfo _cachedExplorerInfo;
     private bool _isDisposed;
 
     // Cache to avoid querying UI Automation repeatedly on every mouse wheel tick
@@ -309,49 +307,14 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0)
+        if (nCode >= 0 && wParam == (IntPtr)WM_MOUSEWHEEL && SettingsManager.Current.TaskbarAppVolumeScrollEnabled)
         {
-            if (wParam == (IntPtr)WmMButtonUp && _interceptedMiddleDown)
-            {
-                _interceptedMiddleDown = false;
-                var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                OnExecMiddleUp(new Point(hookStruct.pt.X, hookStruct.pt.Y));
-                return (IntPtr)1;
-            }
-
-            if (wParam == (IntPtr)WmMButtonDown &&
-                SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled &&
-                (_nativeBridge?.IsActive == true))
-            {
-                var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                if (OnQueryMiddleDown(new Point(hookStruct.pt.X, hookStruct.pt.Y)))
-                {
-                    _interceptedMiddleDown = true;
-                    return (IntPtr)1;
-                }
-                _interceptedMiddleDown = false;
-            }
-        }
-
-        if (nCode >= 0 && wParam == (IntPtr)WM_MOUSEWHEEL)
-        {
-            var hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            MSLLHOOKSTRUCT hookStruct = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
             short delta = (short)((hookStruct.mouseData >> 16) & 0xffff);
-
-            if (SettingsManager.Current.TaskbarVolumeIconScrollEnabled &&
-                (_nativeBridge?.IsActive == true) &&
-                OnQueryWheel(new Point(hookStruct.pt.X, hookStruct.pt.Y), delta))
+            if (HandleTaskbarScroll(hookStruct.pt, delta))
             {
+                // Swallowed: prevent Windows default scroll behavior
                 return (IntPtr)1;
-            }
-
-            if (SettingsManager.Current.TaskbarAppVolumeScrollEnabled)
-            {
-                if (HandleTaskbarScroll(hookStruct.pt, delta))
-                {
-                    // Swallowed: prevent Windows default scroll behavior
-                    return (IntPtr)1;
-                }
             }
         }
 
@@ -362,63 +325,23 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
     {
         try
         {
-            IntPtr hWndAtPoint = WindowFromPoint(pt);
-            if (hWndAtPoint == IntPtr.Zero) return false;
-
-            // Don't intercept if mouse is over our own taskbar widget or mixer window
-            uint currentPid = (uint)Process.GetCurrentProcess().Id;
-            GetWindowThreadProcessId(hWndAtPoint, out uint hitPid);
-            if (hitPid == currentPid) return false;
-
-            IntPtr mainTray = FindWindow("Shell_TrayWnd", null);
-            uint explorerPid = 0;
-            if (mainTray != IntPtr.Zero)
+            if (!TryGetTaskbarTargetAtPoint(pt, allowFloatingThumbnails: true, out IntPtr taskbarHwnd, out IntPtr floatingThumbnailHwnd))
             {
-                GetWindowThreadProcessId(mainTray, out explorerPid);
-            }
-            if (explorerPid == 0 || hitPid != explorerPid) return false;
-
-            IntPtr root = GetAncestor(hWndAtPoint, GA_ROOT);
-            if (root == IntPtr.Zero) root = hWndAtPoint;
-
-            StringBuilder sb = new(256);
-            GetClassName(root, sb, 256);
-            string rootClass = sb.ToString();
-
-            sb.Clear();
-            GetClassName(hWndAtPoint, sb, 256);
-            string directClass = sb.ToString();
-
-            bool isTaskbar = rootClass is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
-            bool isThumbnail = false;
-
-            if (!isTaskbar)
-            {
-                if (rootClass is "TaskListThumbnailWnd" or "XamlExplorerHostIslandWindow"
-                    || directClass.StartsWith("TaskListThumbnailWnd")
-                    || directClass.StartsWith("TaskList")
-                    || directClass is "XamlExplorerHostIslandWindow")
-                {
-                    if (GetWindowRect(root, out RECT rootRect) && mainTray != IntPtr.Zero && GetWindowRect(mainTray, out RECT trayRect))
-                    {
-                        if (rootRect.Bottom <= trayRect.Bottom + 15 && rootRect.Top >= trayRect.Top - 600)
-                        {
-                            isThumbnail = true;
-                        }
-                    }
-                }
+                return false;
             }
 
-            if (!isTaskbar && !isThumbnail) return false;
-
-            IntPtr taskbarHwnd = isTaskbar ? root : mainTray;
-
-            if (isThumbnail)
+            if (floatingThumbnailHwnd == IntPtr.Zero && IsSystemTrayScrollTarget(pt, taskbarHwnd))
             {
-                ShowWindow(root, SW_HIDE);
-                if (mainTray != IntPtr.Zero && GetWindowRect(mainTray, out RECT tr))
+                // Let Explorer's WH_GETMESSAGE hook (FFNT_GetMsgProc -> OnQueryWheel) handle system volume icon scroll
+                return false;
+            }
+
+            if (floatingThumbnailHwnd != IntPtr.Zero)
+            {
+                ShowWindow(floatingThumbnailHwnd, SW_HIDE);
+                if (GetWindowRect(taskbarHwnd, out RECT taskbarRect))
                 {
-                    pt.Y = tr.Top + (tr.Bottom - tr.Top) / 2;
+                    pt.Y = taskbarRect.Top + ((taskbarRect.Bottom - taskbarRect.Top) / 2);
                 }
             }
 
@@ -441,10 +364,13 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
     private void ProcessTaskbarScroll(POINT pt, short delta, IntPtr taskbarHwnd)
     {
-        var mixer = _mainWindow.VolumeMixerWindow;
-        if (mixer == null) return;
+        VolumeMixerWindow mixer = _mainWindow.VolumeMixerWindow;
+        if (mixer == null)
+        {
+            return;
+        }
 
-        var point = new System.Windows.Point(pt.X, pt.Y);
+        Point point = new(pt.X, pt.Y);
         long now = Environment.TickCount64;
 
         // 1. Check if point is inside cached taskbar button (only for single button sized bounds)
@@ -713,14 +639,14 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        var mixer = _mainWindow.VolumeMixerWindow;
-        if (mixer == null)
+        POINT pt = ToWin32Point(screenPoint);
+        if (!TryGetTaskbarTargetAtPoint(pt, allowFloatingThumbnails: false, out IntPtr taskbarHwnd, out _))
         {
             return false;
         }
 
-        IntPtr taskbarHwnd = FindWindow("Shell_TrayWnd", null);
-        if (taskbarHwnd == IntPtr.Zero)
+        VolumeMixerWindow mixer = _mainWindow.VolumeMixerWindow;
+        if (mixer == null)
         {
             return false;
         }
@@ -741,7 +667,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        var sessions = ResolveAllMatchingSessions(appName, mixer.ViewModel);
+        List<AudioSessionModel> sessions = ResolveAllMatchingSessions(appName, mixer.ViewModel);
         if (sessions.Count == 0)
         {
             return false;
@@ -763,16 +689,13 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        IntPtr taskbarHwnd = GetTaskbarWindowAtPoint(screenPoint);
-        if (taskbarHwnd == IntPtr.Zero)
+        POINT pt = ToWin32Point(screenPoint);
+        if (!TryGetTaskbarTargetAtPoint(pt, allowFloatingThumbnails: false, out IntPtr taskbarHwnd, out _))
         {
             return false;
         }
 
-        bool isCachedVolumeIcon = _cachedVolumeIconRect != Rect.Empty &&
-                                  (DateTime.UtcNow - _cachedVolumeIconRectUtc).TotalSeconds < 5 &&
-                                  _cachedVolumeIconRect.Contains(screenPoint);
-
+        bool isCachedVolumeIcon = IsCachedVolumeIconPoint(screenPoint);
         if (!isCachedVolumeIcon)
         {
             if (TryGetSystemVolumeIconBounds(screenPoint, taskbarHwnd, out Rect bounds))
@@ -797,42 +720,137 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         return true;
     }
 
-    private static IntPtr GetTaskbarWindowAtPoint(Point screenPoint)
+    private bool IsCachedVolumeIconPoint(Point screenPoint)
+        => _cachedVolumeIconRect != Rect.Empty
+            && (DateTime.UtcNow - _cachedVolumeIconRectUtc).TotalSeconds < 5
+            && _cachedVolumeIconRect.Contains(screenPoint);
+
+    private bool IsSystemTrayScrollTarget(POINT pt, IntPtr taskbarHwnd)
     {
+        if (!SettingsManager.Current.TaskbarVolumeIconScrollEnabled || _nativeBridge?.IsActive != true)
+        {
+            return false;
+        }
+
+        if (IsCachedVolumeIconPoint(new Point(pt.X, pt.Y)))
+        {
+            return true;
+        }
+
+        IntPtr trayNotifyHwnd = FindWindowEx(taskbarHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+        return trayNotifyHwnd != IntPtr.Zero
+            && GetWindowRect(trayNotifyHwnd, out RECT trayNotifyRect)
+            && IsPointInRect(pt, trayNotifyRect);
+    }
+
+    private static POINT ToWin32Point(Point screenPoint)
+        => new()
+        {
+            X = (int)Math.Round(screenPoint.X),
+            Y = (int)Math.Round(screenPoint.Y)
+        };
+
+    private static bool IsPointInRect(POINT pt, RECT rect)
+        => pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+
+    private bool TryGetTaskbarTargetAtPoint(POINT pt, bool allowFloatingThumbnails, out IntPtr taskbarHwnd, out IntPtr floatingThumbnailHwnd)
+    {
+        taskbarHwnd = IntPtr.Zero;
+        floatingThumbnailHwnd = IntPtr.Zero;
+
         try
         {
-            IntPtr hwnd = WindowFromPoint(new POINT
+            IntPtr hWndAtPoint = WindowFromPoint(pt);
+            if (hWndAtPoint == IntPtr.Zero)
             {
-                X = (int)Math.Round(screenPoint.X),
-                Y = (int)Math.Round(screenPoint.Y)
-            });
-
-            if (hwnd == IntPtr.Zero)
-            {
-                return IntPtr.Zero;
+                return false;
             }
 
-            IntPtr rootHwnd = GetAncestor(hwnd, 2); // GA_ROOT
-            if (rootHwnd == IntPtr.Zero)
+            // Don't intercept if mouse is over our own windows (e.g., TaskbarWindow, MainWindow, VolumeMixerWindow)
+            GetWindowThreadProcessId(hWndAtPoint, out uint hitPid);
+            if (hitPid == 0 || hitPid == (uint)Environment.ProcessId)
             {
-                return IntPtr.Zero;
+                return false;
             }
 
-            var classNameSb = new System.Text.StringBuilder(256);
-            int classLen = GetClassName(rootHwnd, classNameSb, classNameSb.Capacity);
-            string rootClass = classLen > 0 ? classNameSb.ToString(0, classLen) : string.Empty;
-            if (string.Equals(rootClass, "Shell_TrayWnd", StringComparison.Ordinal) ||
-                string.Equals(rootClass, "Shell_SecondaryTrayWnd", StringComparison.Ordinal))
+            if (!ExplorerTaskbarHelper.TryGetPrimaryTaskbarInfo(ref _cachedExplorerInfo, out ExplorerTaskbarInfo explorerInfo)
+                || hitPid != explorerInfo.ExplorerPid)
             {
-                return rootHwnd;
+                return false;
             }
 
-            return IntPtr.Zero;
+            IntPtr root = GetAncestor(hWndAtPoint, GA_ROOT);
+            if (root == IntPtr.Zero)
+            {
+                root = hWndAtPoint;
+            }
+
+            string rootClass = ExplorerTaskbarHelper.GetWindowClassName(root);
+            if (ExplorerTaskbarHelper.IsTaskbarWindowClass(rootClass))
+            {
+                taskbarHwnd = root;
+                return true;
+            }
+
+            bool isIsland = rootClass is "XamlExplorerHostIslandWindow";
+            bool isThumbnail = rootClass is "TaskListThumbnailWnd";
+            if (!isIsland && !(allowFloatingThumbnails && isThumbnail))
+            {
+                return false;
+            }
+
+            IntPtr refTray = ExplorerTaskbarHelper.FindTaskbarForMonitor(root, explorerInfo);
+            if (refTray == IntPtr.Zero || !GetWindowRect(refTray, out RECT trayRect))
+            {
+                return false;
+            }
+
+            if (isIsland && IsPointInRect(pt, trayRect))
+            {
+                taskbarHwnd = refTray;
+                return true;
+            }
+
+            if (!allowFloatingThumbnails
+                || !GetWindowRect(root, out RECT rootRect)
+                || !IsRectNearTaskbar(rootRect, trayRect))
+            {
+                return false;
+            }
+
+            taskbarHwnd = refTray;
+            floatingThumbnailHwnd = root;
+            return true;
         }
-        catch
+        catch (Exception ex)
         {
-            return IntPtr.Zero;
+            Logger.Debug(ex, "Error checking taskbar target at point");
+            return false;
         }
+    }
+
+    private static bool IsRectNearTaskbar(RECT rootRect, RECT trayRect)
+    {
+        bool isHorizontal = (trayRect.Right - trayRect.Left) >= (trayRect.Bottom - trayRect.Top);
+        return isHorizontal
+            ? IsAxisNearTaskbar(rootRect.Left, rootRect.Right, rootRect.Top, rootRect.Bottom, trayRect.Left, trayRect.Right, trayRect.Top, trayRect.Bottom)
+            : IsAxisNearTaskbar(rootRect.Top, rootRect.Bottom, rootRect.Left, rootRect.Right, trayRect.Top, trayRect.Bottom, trayRect.Left, trayRect.Right);
+    }
+
+    private static bool IsAxisNearTaskbar(
+        int rootPrimaryStart,
+        int rootPrimaryEnd,
+        int rootCrossStart,
+        int rootCrossEnd,
+        int trayPrimaryStart,
+        int trayPrimaryEnd,
+        int trayCrossStart,
+        int trayCrossEnd)
+    {
+        bool overlapsPrimary = rootPrimaryEnd > trayPrimaryStart && rootPrimaryStart < trayPrimaryEnd;
+        bool nearTrailingEdge = rootCrossEnd <= (trayCrossEnd + 15) && rootCrossStart >= (trayCrossStart - 600);
+        bool nearLeadingEdge = rootCrossStart >= (trayCrossStart - 15) && rootCrossEnd <= (trayCrossEnd + 600);
+        return overlapsPrimary && (nearTrailingEdge || nearLeadingEdge);
     }
 
     private static bool IsMatchingVolumeElement(AutomationElement element, out Rect matchedRect)

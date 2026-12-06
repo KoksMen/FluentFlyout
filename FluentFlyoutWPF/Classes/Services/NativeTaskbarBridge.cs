@@ -1,6 +1,8 @@
 // Copyright (c) 2024-2026 The FluentFlyout Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+using FluentFlyout.Classes;
+using FluentFlyoutWPF.Classes.Utils;
 using NLog;
 using System.Diagnostics;
 using System.IO;
@@ -79,10 +81,10 @@ public sealed partial class NativeTaskbarBridge : IDisposable
     private MemoryMappedViewAccessor? _mmfView;
     private EventWaitHandle? _shutdownEvent;
     private IntPtr _nativeModule;
-    private IntPtr _hookHandle;
+    private readonly List<(IntPtr Handle, uint ThreadId)> _hooks = [];
     private bool _isDisposed;
 
-    public bool IsActive => _hookHandle != IntPtr.Zero;
+    public bool IsActive => _hooks.Count > 0;
     public string? LastErrorReason { get; private set; }
 
     public NativeTaskbarBridge(
@@ -279,16 +281,29 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             };
             _mmfView.Write(0, ref cfg);
 
-            _hookHandle = SetWindowsHookEx(WhGetMessage, procPtr, _nativeModule, explorerThreadId);
-            if (_hookHandle == IntPtr.Zero)
+            List<uint> targetThreadIds = GetExplorerTaskbarThreadIds(explorerPid, explorerThreadId);
+            foreach (uint threadId in targetThreadIds)
             {
-                LastErrorReason = $"SetWindowsHookEx failed (Win32 {Marshal.GetLastWin32Error()}).";
-                Logger.Error($"[NativeTaskbar] {LastErrorReason}");
-                Stop();
-                return false;
+                IntPtr hook = SetWindowsHookEx(WhGetMessage, procPtr, _nativeModule, threadId);
+                if (hook == IntPtr.Zero)
+                {
+                    int win32Error = Marshal.GetLastWin32Error();
+                    if (_hooks.Count == 0)
+                    {
+                        LastErrorReason = $"SetWindowsHookEx failed (Win32 {win32Error}).";
+                        Logger.Error($"[NativeTaskbar] {LastErrorReason}");
+                        Stop();
+                        return false;
+                    }
+
+                    Logger.Warn($"[NativeTaskbar] Failed to attach hook to secondary Explorer thread {threadId} (Win32 {win32Error}).");
+                    continue;
+                }
+
+                _hooks.Add((hook, threadId));
             }
 
-            Logger.Info($"[NativeTaskbar] Attached to explorer.exe PID {explorerPid}, thread {explorerThreadId}.");
+            Logger.Info($"[NativeTaskbar] Attached to explorer.exe PID {explorerPid}, threads [{string.Join(", ", _hooks.Select(h => h.ThreadId))}].");
             return true;
         }
         catch (Exception ex)
@@ -342,17 +357,28 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             }
         }
 
-        if (_hookHandle != IntPtr.Zero)
+        foreach ((IntPtr hookHandle, uint _) in _hooks)
         {
-            UnhookWindowsHookEx(_hookHandle);
-            _hookHandle = IntPtr.Zero;
+            if (hookHandle != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(hookHandle);
+            }
         }
+
+        foreach ((IntPtr _, uint threadId) in _hooks)
+        {
+            if (threadId != 0)
+            {
+                NativeMethods.PostThreadMessage(threadId, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+        _hooks.Clear();
 
         if (_mmfView != null)
         {
             try
             {
-                var sw = Stopwatch.StartNew();
+                Stopwatch sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds < 200)
                 {
                     _mmfView.Read(0, out FfntSharedConfig cfg);
@@ -383,19 +409,36 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             _shutdownEvent = null;
         }
 
+        _mmfView?.Dispose();
+        _mmfView = null;
+        _mmf?.Dispose();
+        _mmf = null;
+
         if (_nativeModule != IntPtr.Zero)
         {
             FreeLibrary(_nativeModule);
             _nativeModule = IntPtr.Zero;
         }
 
-        _mmfView?.Dispose();
-        _mmfView = null;
-        _mmf?.Dispose();
-        _mmf = null;
-
         _ipcSource?.Dispose();
         _ipcSource = null;
+    }
+
+    private static List<uint> GetExplorerTaskbarThreadIds(uint explorerPid, uint primaryThreadId)
+    {
+        List<uint> threadIds = [primaryThreadId];
+        HashSet<uint> seen = [primaryThreadId];
+
+        List<(IntPtr Hwnd, uint ThreadId)> taskbarWindows = ExplorerTaskbarHelper.GetVisibleTaskbarWindows(explorerPid);
+        foreach ((IntPtr _, uint tid) in taskbarWindows)
+        {
+            if (seen.Add(tid))
+            {
+                threadIds.Add(tid);
+            }
+        }
+
+        return threadIds;
     }
 
     private void EnsureIpcWindow()
