@@ -732,7 +732,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        if (IsCachedVolumeIconPoint(new Point(pt.X, pt.Y)))
+        if (IsCachedVolumeIconPoint(new(pt.X, pt.Y)))
         {
             return true;
         }

@@ -39,7 +39,7 @@ internal static class ExplorerTaskbarHelper
             GetWindowThreadProcessId(mainTray, out explorerPid);
         }
 
-        cachedInfo = new ExplorerTaskbarInfo(mainTray, explorerPid);
+        cachedInfo = new(mainTray, explorerPid);
         info = cachedInfo;
         return mainTray != IntPtr.Zero && explorerPid != 0;
     }
