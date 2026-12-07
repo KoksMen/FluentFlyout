@@ -8,6 +8,7 @@ using FluentFlyoutWPF.Models;
 using FluentFlyoutWPF.ViewModels;
 using FluentFlyoutWPF.Windows;
 using NLog;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -21,13 +22,31 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 {
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
+    private const int SnapshotRefreshIdle = 0;
+    private const int SnapshotRefreshRunning = 1;
+    private const int SnapshotRefreshRerun = 2;
+    private const int MiddleClickExpiryMs = 5000;
+
+    private readonly record struct PendingMiddleClick(string AppName, Rect Bounds, IntPtr TaskbarHwnd, long QueryTick);
+    private readonly record struct TaskbarButtonEntry(string AppName, Rect Bounds);
+    private sealed record TaskbarSnapshot(IntPtr TaskbarHwnd, IReadOnlyList<TaskbarButtonEntry> Buttons, Rect VolumeIconRect, long CapturedTick);
+    private sealed record CachedVolumeIconBounds(Rect Bounds, DateTime CapturedUtc);
+
     private readonly MainWindow _mainWindow;
     private readonly LowLevelMouseProc _mouseProc;
     private IntPtr _hookId = IntPtr.Zero;
     private NativeTaskbarBridge? _nativeBridge;
-    private string? _pendingMiddleClickAppName;
-    private Rect _pendingMiddleClickBounds = Rect.Empty;
-    private IntPtr _pendingMiddleClickTaskbarHwnd;
+    private readonly ConcurrentDictionary<int, PendingMiddleClick> _pendingMiddleClicks = new();
+    private readonly ConcurrentDictionary<IntPtr, TaskbarSnapshot> _snapshots = new();
+    private readonly ConcurrentDictionary<IntPtr, byte> _dirtyTaskbars = new();
+    private volatile CachedVolumeIconBounds? _cachedVolumeIcon;
+    private int _snapshotRefreshState = SnapshotRefreshIdle;
+    private WinEventProc? _winEventProc;
+    private IntPtr _explorerWinEventHook;
+    private uint _hookedExplorerPid;
+    private long _lastWinEventScheduleTick;
+    private long _lastHoverHintResolveTick;
+    private int _trailingRefreshScheduled;
     private ExplorerTaskbarInfo _cachedExplorerInfo;
     private bool _isDisposed;
 
@@ -99,6 +118,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
                 else
                 {
                     Logger.Info("Taskbar app volume mouse hook installed successfully.");
+                    StartSnapshotTracking();
                 }
             }
         }
@@ -118,6 +138,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         }
 
         StopNativeMiddleClickMute();
+        StopSnapshotTrackingIfIdle();
     }
 
     public bool StartNativeMiddleClickMute()
@@ -129,11 +150,15 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        _nativeBridge ??= new NativeTaskbarBridge(OnQueryMiddleDown, OnExecMiddleUp, OnQueryWheel);
+        _nativeBridge ??= new NativeTaskbarBridge(OnQueryMiddleDown, OnExecMiddleUp, OnQueryWheel, OnHoverHint);
         _nativeBridge.SetFeatureFlags(
             SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled,
             SettingsManager.Current.TaskbarVolumeIconScrollEnabled);
-        if (_nativeBridge.IsActive) return true;
+        if (_nativeBridge.IsActive)
+        {
+            StartSnapshotTracking();
+            return true;
+        }
 
         SettingsManager.Current.NativeSessionInProgress = true;
         SettingsManager.SaveSettings();
@@ -146,20 +171,23 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             SettingsManager.SaveSettings();
             Logger.Warn($"[TaskbarAppVolume] Native middle-click mute failed to start: {_nativeBridge.LastErrorReason}");
         }
-        else if (SettingsManager.Current.NativeConsecutiveFailures != 0)
+        else
         {
-            SettingsManager.Current.NativeConsecutiveFailures = 0;
-            SettingsManager.SaveSettings();
+            if (SettingsManager.Current.NativeConsecutiveFailures != 0)
+            {
+                SettingsManager.Current.NativeConsecutiveFailures = 0;
+                SettingsManager.SaveSettings();
+            }
+            StartSnapshotTracking();
         }
         return started;
     }
 
     public void StopNativeMiddleClickMute(bool isCleanShutdown = true)
     {
-        _pendingMiddleClickAppName = null;
-        _pendingMiddleClickBounds = Rect.Empty;
-        _pendingMiddleClickTaskbarHwnd = IntPtr.Zero;
+        _pendingMiddleClicks.Clear();
         _nativeBridge?.Stop();
+        StopSnapshotTrackingIfIdle(force: !isCleanShutdown);
 
         if (isCleanShutdown)
         {
@@ -243,6 +271,8 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         // Clean up stale hook/MMF from the previous Explorer process without resetting failure count
         StopNativeMiddleClickMute(isCleanShutdown: false);
+        _cachedExplorerInfo = default;
+        _snapshots.Clear();
 
         SettingsManager.Current.NativeSessionInProgress = false;
         SettingsManager.Current.NativeConsecutiveFailures++;
@@ -364,7 +394,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
     private void ProcessTaskbarScroll(POINT pt, short delta, IntPtr taskbarHwnd)
     {
-        VolumeMixerWindow mixer = _mainWindow.VolumeMixerWindow;
+        VolumeMixerWindow? mixer = _mainWindow.VolumeMixerWindow;
         if (mixer == null)
         {
             return;
@@ -374,7 +404,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         long now = Environment.TickCount64;
 
         // 1. Check if point is inside cached taskbar button (only for single button sized bounds)
-        bool isButtonSized = _cachedBounds.Width > 0 && _cachedBounds.Width <= 120 && _cachedBounds.Height > 0 && _cachedBounds.Height <= 80;
+        bool isButtonSized = _cachedBounds.Width > 0 && _cachedBounds.Width <= 240 && _cachedBounds.Height > 0 && _cachedBounds.Height <= 80;
         bool useCache = _cachedBounds != Rect.Empty 
                         && isButtonSized
                         && _cachedBounds.Contains(point) 
@@ -386,15 +416,20 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         if (!useCache)
         {
-            (appName, anchorRect) = ResolveTaskbarElement(point, taskbarHwnd);
-            bool newIsButtonSized = anchorRect.Width > 0 && anchorRect.Width <= 120 && anchorRect.Height > 0 && anchorRect.Height <= 80;
+            bool matchedSnapshot = TryFindSnapshotButton(taskbarHwnd, point, out appName, out anchorRect);
+            if (!matchedSnapshot)
+            {
+                (appName, anchorRect) = ResolveTaskbarElement(point);
+                RequestSnapshotRefresh(taskbarHwnd);
+            }
+            bool newIsButtonSized = anchorRect.Width > 0 && anchorRect.Width <= 240 && anchorRect.Height > 0 && anchorRect.Height <= 80;
             _cachedBounds = newIsButtonSized ? anchorRect : Rect.Empty;
             _cachedAppName = appName;
             _lastHoverTick = now;
             session = null;
             _cachedSession = null;
             _cachedSessionResolved = false;
-            Logger.Info($"[TaskbarAppVolume] Fresh resolution at ({pt.X},{pt.Y}): appName='{appName}', anchorRect={anchorRect}");
+            Logger.Info($"[TaskbarAppVolume] Fresh resolution at ({pt.X},{pt.Y}): appName='{appName}', anchorRect={anchorRect}, snapshot={matchedSnapshot}");
         }
 
         float stepFraction = Math.Clamp(SettingsManager.Current.VolumeScrollStep, 1, 20) / 100.0f;
@@ -402,7 +437,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         if (!string.IsNullOrEmpty(appName) && session == null && !_cachedSessionResolved)
         {
-            session = ResolveSession(appName, mixer.ViewModel);
+            session = ResolveSession(appName, mixer.ViewModel, allowRefresh: false);
             _cachedSession = session;
             _cachedSessionResolved = true;
         }
@@ -434,55 +469,59 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         }
     }
 
-    private static (string? appName, Rect bounds) ResolveTaskbarElement(System.Windows.Point point, IntPtr taskbarHwnd)
+    private static string? TryNormalizeTaskbarName(string? rawName)
     {
-        // Strategy 1: FromPoint with RawViewWalker traversal
+        if (string.IsNullOrWhiteSpace(rawName) || SystemTaskbarNames.Contains(rawName))
+        {
+            return null;
+        }
+
+        string cleaned = CleanTaskbarAppName(rawName);
+        return !string.IsNullOrWhiteSpace(cleaned) && !SystemTaskbarNames.Contains(cleaned)
+            ? cleaned
+            : null;
+    }
+
+    private static string? TryExtractTaskbarAppName(string? name, string? autoId, string? helpText)
+    {
+        string? normalizedName = TryNormalizeTaskbarName(name);
+        if (normalizedName != null)
+        {
+            return normalizedName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(autoId)
+            && !autoId.StartsWith("Taskbar", StringComparison.OrdinalIgnoreCase)
+            && !SystemTaskbarNames.Contains(autoId))
+        {
+            string cleanedId = CleanAutomationId(autoId);
+            if (!string.IsNullOrWhiteSpace(cleanedId) && !SystemTaskbarNames.Contains(cleanedId))
+            {
+                return cleanedId;
+            }
+        }
+
+        return TryNormalizeTaskbarName(helpText);
+    }
+
+    private static (string? appName, Rect bounds) ResolveTaskbarElement(System.Windows.Point point)
+    {
         try
         {
-            var element = AutomationElement.FromPoint(point);
+            AutomationElement? element = AutomationElement.FromPoint(point);
             if (element != null)
             {
-                var current = element;
+                AutomationElement? current = element;
                 for (int i = 0; i < 12 && current != null; i++)
                 {
                     try
                     {
-                        string name = current.Current.Name;
-                        string autoId = current.Current.AutomationId;
-                        string helpText = current.Current.HelpText;
-                        Rect bounds = current.Current.BoundingRectangle;
-
-                        // Check Name
-                        if (!string.IsNullOrWhiteSpace(name) && !SystemTaskbarNames.Contains(name))
+                        string? extracted = TryExtractTaskbarAppName(current.Current.Name, current.Current.AutomationId, current.Current.HelpText);
+                        if (!string.IsNullOrWhiteSpace(extracted))
                         {
-                            string cleaned = CleanTaskbarAppName(name);
-                            if (!string.IsNullOrWhiteSpace(cleaned) && !SystemTaskbarNames.Contains(cleaned))
-                            {
-                                Logger.Info($"[TaskbarAppVolume] Found by Name at raw level {i}: '{name}' -> '{cleaned}', bounds: {bounds}");
-                                return (cleaned, bounds);
-                            }
-                        }
-
-                        // Check AutomationId
-                        if (!string.IsNullOrWhiteSpace(autoId) && !autoId.StartsWith("Taskbar") && !SystemTaskbarNames.Contains(autoId))
-                        {
-                            string cleanedId = CleanAutomationId(autoId);
-                            if (!string.IsNullOrWhiteSpace(cleanedId) && !SystemTaskbarNames.Contains(cleanedId))
-                            {
-                                Logger.Info($"[TaskbarAppVolume] Found by AutomationId at raw level {i}: '{autoId}' -> '{cleanedId}', bounds: {bounds}");
-                                return (cleanedId, bounds);
-                            }
-                        }
-
-                        // Check HelpText
-                        if (!string.IsNullOrWhiteSpace(helpText) && !SystemTaskbarNames.Contains(helpText))
-                        {
-                            string cleanedHelp = CleanTaskbarAppName(helpText);
-                            if (!string.IsNullOrWhiteSpace(cleanedHelp))
-                            {
-                                Logger.Info($"[TaskbarAppVolume] Found by HelpText at raw level {i}: '{helpText}' -> '{cleanedHelp}', bounds: {bounds}");
-                                return (cleanedHelp, bounds);
-                            }
+                            Rect bounds = current.Current.BoundingRectangle;
+                            Logger.Info($"[TaskbarAppVolume] Found at raw level {i}: '{extracted}', bounds: {bounds}");
+                            return (extracted, bounds);
                         }
 
                         current = TreeWalker.RawViewWalker.GetParent(current);
@@ -497,65 +536,6 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         catch (Exception ex)
         {
             Logger.Debug(ex, "FromPoint resolution failed");
-        }
-
-        // Strategy 2: Taskbar children bounding box hit-test
-        if (taskbarHwnd != IntPtr.Zero)
-        {
-            try
-            {
-                var root = AutomationElement.FromHandle(taskbarHwnd);
-                if (root != null)
-                {
-                    var buttons = root.FindAll(
-                        TreeScope.Descendants,
-                        new OrCondition(
-                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
-                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)
-                        )
-                    );
-
-                    for (int i = 0; i < buttons.Count; i++)
-                    {
-                        var btn = buttons[i];
-                        try
-                        {
-                            Rect rect = btn.Current.BoundingRectangle;
-                            if (rect != Rect.Empty && rect.Contains(point))
-                            {
-                                string name = btn.Current.Name;
-                                string autoId = btn.Current.AutomationId;
-
-                                if (!string.IsNullOrWhiteSpace(name) && !SystemTaskbarNames.Contains(name))
-                                {
-                                    string cleaned = CleanTaskbarAppName(name);
-                                    if (!string.IsNullOrWhiteSpace(cleaned) && !SystemTaskbarNames.Contains(cleaned))
-                                    {
-                                        Logger.Info($"[TaskbarAppVolume] Hit-test matched button: '{name}' -> '{cleaned}', bounds: {rect}");
-                                        return (cleaned, rect);
-                                    }
-                                }
-
-                                if (!string.IsNullOrWhiteSpace(autoId))
-                                {
-                                    string cleanedId = CleanAutomationId(autoId);
-                                    if (!string.IsNullOrWhiteSpace(cleanedId) && !SystemTaskbarNames.Contains(cleanedId))
-                                    {
-                                        Logger.Info($"[TaskbarAppVolume] Hit-test matched autoId: '{autoId}' -> '{cleanedId}', bounds: {rect}");
-                                        return (cleanedId, rect);
-                                    }
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Debug(ex, "Taskbar children hit-test failed");
-            }
         }
 
         return (null, Rect.Empty);
@@ -628,11 +608,378 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         return trimmed;
     }
 
-    private bool OnQueryMiddleDown(Point screenPoint)
+    private void StartSnapshotTracking()
     {
-        _pendingMiddleClickAppName = null;
-        _pendingMiddleClickBounds = Rect.Empty;
-        _pendingMiddleClickTaskbarHwnd = IntPtr.Zero;
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        if (_winEventProc == null)
+        {
+            _winEventProc = OnSnapshotWinEvent;
+        }
+
+        if (ExplorerTaskbarHelper.TryGetPrimaryTaskbarInfo(ref _cachedExplorerInfo, out ExplorerTaskbarInfo explorerInfo))
+        {
+            if (_explorerWinEventHook != IntPtr.Zero && _hookedExplorerPid != explorerInfo.ExplorerPid)
+            {
+                UnhookWinEvent(_explorerWinEventHook);
+                _explorerWinEventHook = IntPtr.Zero;
+                _hookedExplorerPid = 0;
+            }
+
+            if (_explorerWinEventHook == IntPtr.Zero)
+            {
+                _explorerWinEventHook = SetWinEventHook(
+                    EVENT_OBJECT_CREATE,
+                    EVENT_OBJECT_REORDER,
+                    IntPtr.Zero,
+                    _winEventProc,
+                    explorerInfo.ExplorerPid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                if (_explorerWinEventHook != IntPtr.Zero)
+                {
+                    _hookedExplorerPid = explorerInfo.ExplorerPid;
+                }
+            }
+        }
+
+        RequestAllTaskbarsSnapshotRefresh();
+    }
+
+    private void StopSnapshotTrackingIfIdle(bool force = false)
+    {
+        if (!force && (_hookId != IntPtr.Zero || _nativeBridge?.IsActive == true))
+        {
+            return;
+        }
+
+        if (_explorerWinEventHook != IntPtr.Zero)
+        {
+            UnhookWinEvent(_explorerWinEventHook);
+            _explorerWinEventHook = IntPtr.Zero;
+            _hookedExplorerPid = 0;
+        }
+
+        Interlocked.Exchange(ref _trailingRefreshScheduled, 0);
+        _dirtyTaskbars.Clear();
+        _snapshots.Clear();
+    }
+
+    private void OnSnapshotWinEvent(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (_isDisposed || hwnd == IntPtr.Zero || (idObject != 0 && idObject != OBJID_CLIENT))
+        {
+            return;
+        }
+
+        IntPtr root = GetAncestor(hwnd, GA_ROOT);
+        if (root == IntPtr.Zero)
+        {
+            root = hwnd;
+        }
+
+        string rootClass = ExplorerTaskbarHelper.GetWindowClassName(root);
+        if (!ExplorerTaskbarHelper.IsTaskbarWindowClass(rootClass) && rootClass != "XamlExplorerHostIslandWindow")
+        {
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        if ((now - _lastWinEventScheduleTick) < 150)
+        {
+            if (Interlocked.CompareExchange(ref _trailingRefreshScheduled, 1, 0) == 0)
+            {
+                _ = Task.Delay(180).ContinueWith(_ =>
+                {
+                    Interlocked.Exchange(ref _trailingRefreshScheduled, 0);
+                    if (_isDisposed)
+                    {
+                        return;
+                    }
+
+                    _lastWinEventScheduleTick = Environment.TickCount64;
+                    RequestAllTaskbarsSnapshotRefresh();
+                }, TaskScheduler.Default);
+            }
+            return;
+        }
+
+        _lastWinEventScheduleTick = now;
+        RequestAllTaskbarsSnapshotRefresh();
+    }
+
+    private void RequestAllTaskbarsSnapshotRefresh()
+    {
+        if (_isDisposed || !ExplorerTaskbarHelper.TryGetPrimaryTaskbarInfo(ref _cachedExplorerInfo, out ExplorerTaskbarInfo explorerInfo))
+        {
+            return;
+        }
+
+        List<(IntPtr Hwnd, uint ThreadId)> taskbars = ExplorerTaskbarHelper.GetVisibleTaskbarWindows(explorerInfo.ExplorerPid);
+        if (taskbars.Count == 0 && explorerInfo.MainTrayHwnd != IntPtr.Zero)
+        {
+            RequestSnapshotRefresh(explorerInfo.MainTrayHwnd);
+            return;
+        }
+
+        foreach ((IntPtr hwnd, uint _) in taskbars)
+        {
+            RequestSnapshotRefresh(hwnd);
+        }
+    }
+
+    private void RequestSnapshotRefresh(IntPtr taskbarHwnd)
+    {
+        if (_isDisposed || taskbarHwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        _dirtyTaskbars[taskbarHwnd] = 1;
+        int prevState = Interlocked.CompareExchange(ref _snapshotRefreshState, SnapshotRefreshRunning, SnapshotRefreshIdle);
+        if (prevState == SnapshotRefreshIdle)
+        {
+            _ = Task.Run(ProcessSnapshotRefreshLoop);
+        }
+        else if (prevState == SnapshotRefreshRunning)
+        {
+            Interlocked.CompareExchange(ref _snapshotRefreshState, SnapshotRefreshRerun, SnapshotRefreshRunning);
+        }
+    }
+
+    private void ProcessSnapshotRefreshLoop()
+    {
+        try
+        {
+            while (!_isDisposed)
+            {
+                List<IntPtr> targets = [.. _dirtyTaskbars.Keys];
+                foreach (IntPtr target in targets)
+                {
+                    _dirtyTaskbars.TryRemove(target, out _);
+                    if (_isDisposed)
+                    {
+                        break;
+                    }
+
+                    TaskbarSnapshot? captured = CaptureTaskbarSnapshot(target);
+                    if (captured != null)
+                    {
+                        _snapshots[target] = captured;
+                        if (captured.VolumeIconRect != Rect.Empty)
+                        {
+                            _cachedVolumeIcon = new CachedVolumeIconBounds(captured.VolumeIconRect, DateTime.UtcNow);
+                        }
+                    }
+                }
+
+                if (!_dirtyTaskbars.IsEmpty)
+                {
+                    continue;
+                }
+
+                if (Interlocked.CompareExchange(ref _snapshotRefreshState, SnapshotRefreshIdle, SnapshotRefreshRunning) == SnapshotRefreshRunning)
+                {
+                    break;
+                }
+
+                Interlocked.Exchange(ref _snapshotRefreshState, SnapshotRefreshRunning);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "[TaskbarAppVolume] Snapshot refresh worker error.");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _snapshotRefreshState, SnapshotRefreshIdle);
+        }
+    }
+
+    private static TaskbarSnapshot? CaptureTaskbarSnapshot(IntPtr taskbarHwnd)
+    {
+        if (taskbarHwnd == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            AutomationElement? root = AutomationElement.FromHandle(taskbarHwnd);
+            if (root == null)
+            {
+                return null;
+            }
+
+            CacheRequest cacheRequest = new()
+            {
+                TreeScope = TreeScope.Element,
+                AutomationElementMode = AutomationElementMode.None
+            };
+            cacheRequest.Add(AutomationElement.NameProperty);
+            cacheRequest.Add(AutomationElement.AutomationIdProperty);
+            cacheRequest.Add(AutomationElement.HelpTextProperty);
+            cacheRequest.Add(AutomationElement.BoundingRectangleProperty);
+            cacheRequest.Add(AutomationElement.ControlTypeProperty);
+
+            List<TaskbarButtonEntry> buttons = [];
+            Rect volumeIconRect = Rect.Empty;
+            RECT trayNotifyRect = default;
+            IntPtr trayNotifyHwnd = FindWindowEx(taskbarHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+            bool hasTrayNotifyRect = trayNotifyHwnd != IntPtr.Zero
+                && GetWindowRect(trayNotifyHwnd, out trayNotifyRect)
+                && trayNotifyRect.Right > trayNotifyRect.Left;
+
+            using (cacheRequest.Activate())
+            {
+                AutomationElementCollection found = root.FindAll(
+                    TreeScope.Descendants,
+                    new OrCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)));
+
+                for (int i = 0; i < found.Count; i++)
+                {
+                    AutomationElement el = found[i];
+                    try
+                    {
+                        Rect rect = el.Cached.BoundingRectangle;
+                        if (rect.IsEmpty
+                            || double.IsInfinity(rect.Left)
+                            || double.IsInfinity(rect.Top)
+                            || rect.Width <= 0
+                            || rect.Height <= 0)
+                        {
+                            continue;
+                        }
+
+                        string name = el.Cached.Name ?? string.Empty;
+                        string autoId = el.Cached.AutomationId ?? string.Empty;
+                        string helpText = el.Cached.HelpText ?? string.Empty;
+
+                        bool isTaskbarAppButton = autoId.StartsWith("Appid:", StringComparison.OrdinalIgnoreCase);
+                        bool isSystemVolumeId = autoId.Equals("Volume", StringComparison.OrdinalIgnoreCase)
+                            || autoId.Equals("Audio", StringComparison.OrdinalIgnoreCase);
+                        bool inTrayArea = !hasTrayNotifyRect || IsRectCenterInWin32Rect(rect, trayNotifyRect, margin: 8);
+
+                        if (!isTaskbarAppButton
+                            && rect.Width <= 240
+                            && rect.Height <= 120
+                            && (isSystemVolumeId || inTrayArea)
+                            && TryMatchVolumeIconMetadata(autoId, name))
+                        {
+                            volumeIconRect = rect;
+                            continue;
+                        }
+
+                        if (rect.Width > 320 || rect.Height > 140)
+                        {
+                            continue;
+                        }
+
+                        string? appName = TryExtractTaskbarAppName(name, autoId, helpText);
+                        if (!string.IsNullOrWhiteSpace(appName))
+                        {
+                            buttons.Add(new TaskbarButtonEntry(appName, rect));
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore stale cached entry
+                    }
+                }
+            }
+
+            return new TaskbarSnapshot(taskbarHwnd, buttons, volumeIconRect, Environment.TickCount64);
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "[TaskbarAppVolume] Failed to capture taskbar UIA snapshot.");
+            return null;
+        }
+    }
+
+    private bool TryFindSnapshotButton(IntPtr taskbarHwnd, Point screenPoint, out string? appName, out Rect bounds)
+    {
+        appName = null;
+        bounds = Rect.Empty;
+
+        if (!_snapshots.TryGetValue(taskbarHwnd, out TaskbarSnapshot? snapshot))
+        {
+            return false;
+        }
+
+        double bestArea = double.MaxValue;
+        foreach (TaskbarButtonEntry entry in snapshot.Buttons)
+        {
+            if (entry.Bounds.Contains(screenPoint))
+            {
+                double area = entry.Bounds.Width * entry.Bounds.Height;
+                if (area < bestArea)
+                {
+                    bestArea = area;
+                    appName = entry.AppName;
+                    bounds = entry.Bounds;
+                }
+            }
+        }
+
+        return !string.IsNullOrWhiteSpace(appName);
+    }
+
+    private void OnHoverHint(Point screenPoint)
+    {
+        if (!SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled && !SettingsManager.Current.TaskbarVolumeIconScrollEnabled)
+        {
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        if ((now - _lastHoverHintResolveTick) < 60)
+        {
+            return;
+        }
+
+        POINT pt = ToWin32Point(screenPoint);
+        if (!TryGetTaskbarTargetAtPoint(pt, allowFloatingThumbnails: false, out IntPtr taskbarHwnd, out _))
+        {
+            return;
+        }
+
+        if (_snapshots.TryGetValue(taskbarHwnd, out TaskbarSnapshot? snap))
+        {
+            bool overKnownTarget = TryFindSnapshotButton(taskbarHwnd, screenPoint, out _, out _)
+                || IsSnapshotVolumeIconPoint(snap, screenPoint);
+            long age = now - snap.CapturedTick;
+            if (overKnownTarget && age < 2000)
+            {
+                return;
+            }
+            if (!overKnownTarget && age < 50)
+            {
+                return;
+            }
+        }
+
+        _lastHoverHintResolveTick = now;
+        RequestSnapshotRefresh(taskbarHwnd);
+    }
+
+    private bool OnQueryMiddleDown(Point screenPoint, int clickId)
+    {
+        long now = Environment.TickCount64;
+        PruneExpiredMiddleClicks(now);
 
         if (!SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
         {
@@ -645,42 +992,56 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        VolumeMixerWindow mixer = _mainWindow.VolumeMixerWindow;
+        VolumeMixerWindow? mixer = _mainWindow.VolumeMixerWindow;
         if (mixer == null)
         {
             return false;
         }
 
-        string? appName = null;
-        Rect anchorRect = Rect.Empty;
-        if (_cachedBounds != Rect.Empty && _cachedBounds.Contains(screenPoint) && !string.IsNullOrWhiteSpace(_cachedAppName))
+        if (!TryFindSnapshotButton(taskbarHwnd, screenPoint, out string? appName, out Rect anchorRect) || string.IsNullOrWhiteSpace(appName))
         {
-            appName = _cachedAppName;
-            anchorRect = _cachedBounds;
-        }
-        else
-        {
-            (appName, anchorRect) = ResolveTaskbarElement(screenPoint, taskbarHwnd);
-        }
-        if (string.IsNullOrWhiteSpace(appName))
-        {
+            RequestSnapshotRefresh(taskbarHwnd);
             return false;
         }
 
-        List<AudioSessionModel> sessions = ResolveAllMatchingSessions(appName, mixer.ViewModel);
+        List<AudioSessionModel> sessions = ResolveAllMatchingSessions(appName, mixer.ViewModel, allowRefresh: false);
         if (sessions.Count == 0)
         {
             return false;
         }
 
-        _pendingMiddleClickAppName = appName;
-        _pendingMiddleClickBounds = anchorRect;
-        _pendingMiddleClickTaskbarHwnd = taskbarHwnd;
+        _pendingMiddleClicks[clickId] = new PendingMiddleClick(appName, anchorRect, taskbarHwnd, now);
         return true;
     }
 
-    private Rect _cachedVolumeIconRect = Rect.Empty;
-    private DateTime _cachedVolumeIconRectUtc = DateTime.MinValue;
+    private void PruneExpiredMiddleClicks(long now)
+    {
+        foreach (KeyValuePair<int, PendingMiddleClick> kv in _pendingMiddleClicks)
+        {
+            if (IsMiddleClickExpired(now, kv.Value.QueryTick))
+            {
+                _pendingMiddleClicks.TryRemove(kv.Key, out _);
+            }
+        }
+    }
+
+    private static bool IsMiddleClickExpired(long now, long queryTick)
+        => (now - queryTick) > MiddleClickExpiryMs;
+
+    private static bool IsSnapshotVolumeIconPoint(TaskbarSnapshot? snapshot, Point screenPoint)
+        => snapshot != null
+            && snapshot.VolumeIconRect != Rect.Empty
+            && snapshot.VolumeIconRect.Contains(screenPoint);
+
+    private static bool IsRectCenterInWin32Rect(Rect rect, RECT bounds, int margin)
+    {
+        double centerX = rect.Left + (rect.Width / 2.0);
+        double centerY = rect.Top + (rect.Height / 2.0);
+        return centerX >= (bounds.Left - margin)
+            && centerX <= (bounds.Right + margin)
+            && centerY >= (bounds.Top - margin)
+            && centerY <= (bounds.Bottom + margin);
+    }
 
     private bool OnQueryWheel(Point screenPoint, int delta)
     {
@@ -695,23 +1056,13 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        bool isCachedVolumeIcon = IsCachedVolumeIconPoint(screenPoint);
-        if (!isCachedVolumeIcon)
-        {
-            if (TryGetSystemVolumeIconBounds(screenPoint, taskbarHwnd, out Rect bounds))
-            {
-                _cachedVolumeIconRect = bounds;
-                _cachedVolumeIconRectUtc = DateTime.UtcNow;
-                isCachedVolumeIcon = true;
-            }
-            else
-            {
-                _cachedVolumeIconRect = Rect.Empty;
-            }
-        }
+        bool isVolumeIcon = (_snapshots.TryGetValue(taskbarHwnd, out TaskbarSnapshot? snap)
+            && IsSnapshotVolumeIconPoint(snap, screenPoint))
+            || IsCachedVolumeIconPoint(screenPoint);
 
-        if (!isCachedVolumeIcon)
+        if (!isVolumeIcon)
         {
+            RequestSnapshotRefresh(taskbarHwnd);
             return false;
         }
 
@@ -721,9 +1072,13 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
     }
 
     private bool IsCachedVolumeIconPoint(Point screenPoint)
-        => _cachedVolumeIconRect != Rect.Empty
-            && (DateTime.UtcNow - _cachedVolumeIconRectUtc).TotalSeconds < 5
-            && _cachedVolumeIconRect.Contains(screenPoint);
+    {
+        CachedVolumeIconBounds? cached = _cachedVolumeIcon;
+        return cached != null
+            && cached.Bounds != Rect.Empty
+            && (DateTime.UtcNow - cached.CapturedUtc).TotalSeconds < 5
+            && cached.Bounds.Contains(screenPoint);
+    }
 
     private bool IsSystemTrayScrollTarget(POINT pt, IntPtr taskbarHwnd)
     {
@@ -853,109 +1208,22 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         return overlapsPrimary && (nearTrailingEdge || nearLeadingEdge);
     }
 
-    private static bool IsMatchingVolumeElement(AutomationElement element, out Rect matchedRect)
+    private static bool TryMatchVolumeIconMetadata(string? automationId, string? name)
     {
-        matchedRect = Rect.Empty;
-        try
+        string autoId = automationId ?? string.Empty;
+        string displayName = name ?? string.Empty;
+
+        if (autoId.Equals("Volume", StringComparison.OrdinalIgnoreCase)
+            || autoId.Equals("Audio", StringComparison.OrdinalIgnoreCase))
         {
-            var current = element.Current;
-            Rect rect = current.BoundingRectangle;
-            if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0 || rect.Width > 240 || rect.Height > 120)
-            {
-                return false;
-            }
-
-            string automationId = current.AutomationId ?? string.Empty;
-            string name = current.Name ?? string.Empty;
-
-            if (automationId.Equals("Volume", StringComparison.OrdinalIgnoreCase) ||
-                automationId.Equals("Audio", StringComparison.OrdinalIgnoreCase))
-            {
-                matchedRect = rect;
-                return true;
-            }
-
-            if (!ContainsAny(name, "clock", "часы", "time", "время", "date", "дата", "notification", "уведомления", "language", "язык", "keyboard", "раскладка") &&
-                ContainsAny(name,
-                    "volume", "speaker", "audio", "sound", "headphones", "muted",
-                    "громкость", "динамик", "звук", "аудио", "наушники", "без звука", "том"))
-            {
-                matchedRect = rect;
-                return true;
-            }
-        }
-        catch
-        {
-            // Ignore transient UIA element access failures
+            return true;
         }
 
-        return false;
-    }
-
-    private static bool TryGetSystemVolumeIconBounds(Point screenPoint, IntPtr taskbarHwnd, out Rect bounds)
-    {
-        bounds = Rect.Empty;
-        try
-        {
-            // Strategy 1: FromPoint with RawViewWalker traversal
-            AutomationElement? element = AutomationElement.FromPoint(screenPoint);
-            if (element != null)
-            {
-                AutomationElement? currentElement = element;
-                for (int depth = 0; depth < 10 && currentElement != null; depth++)
-                {
-                    if (IsMatchingVolumeElement(currentElement, out Rect rect))
-                    {
-                        Logger.Debug($"[TaskbarVolumeIconScroll] Matched via FromPoint depth={depth}: Name='{currentElement.Current.Name}', Rect={rect}");
-                        bounds = rect;
-                        return true;
-                    }
-
-                    currentElement = TreeWalker.RawViewWalker.GetParent(currentElement);
-                }
-            }
-
-            // Strategy 2: Taskbar descendants bounding box hit-test (same proven fallback as ResolveTaskbarElement)
-            AutomationElement? root = AutomationElement.FromHandle(taskbarHwnd);
-            if (root != null)
-            {
-                var candidates = root.FindAll(
-                    TreeScope.Descendants,
-                    new OrCondition(
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)
-                    )
-                );
-
-                for (int i = 0; i < candidates.Count; i++)
-                {
-                    AutomationElement candidate = candidates[i];
-                    try
-                    {
-                        Rect rect = candidate.Current.BoundingRectangle;
-                        if (!rect.IsEmpty && rect.Contains(screenPoint) && IsMatchingVolumeElement(candidate, out Rect matchedRect))
-                        {
-                            Logger.Debug($"[TaskbarVolumeIconScroll] Matched via Descendants hit-test: Name='{candidate.Current.Name}', Rect={matchedRect}");
-                            bounds = matchedRect;
-                            return true;
-                        }
-                    }
-                    catch
-                    {
-                        // Ignore stale UIA child element
-                    }
-                }
-            }
-
-            Logger.Debug($"[TaskbarVolumeIconScroll] No matching volume icon element found at ({screenPoint.X}, {screenPoint.Y}).");
-            return false;
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn(ex, "[TaskbarVolumeIconScroll] Error hit-testing system volume icon.");
-            return false;
-        }
+        return !ContainsAny(displayName, "clock", "часы", "time", "время", "date", "дата", "notification", "уведомления", "language", "язык", "keyboard", "раскладка")
+            && ContainsAny(
+                displayName,
+                "volume", "speaker", "audio", "sound", "headphones", "muted",
+                "громкость", "динамик", "звук", "аудио", "наушники", "без звука", "том");
     }
 
     private static bool ContainsAny(string text, params string[] keywords)
@@ -976,28 +1244,33 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         return false;
     }
 
-    private void OnExecMiddleUp(Point screenPoint)
+    private void OnExecMiddleUp(int clickId)
     {
-        string? appName = _pendingMiddleClickAppName;
-        Rect anchorRect = _pendingMiddleClickBounds;
-        IntPtr taskbarHwnd = _pendingMiddleClickTaskbarHwnd;
+        if (!SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled)
+        {
+            _pendingMiddleClicks.Clear();
+            return;
+        }
 
-        _pendingMiddleClickAppName = null;
-        _pendingMiddleClickBounds = Rect.Empty;
-        _pendingMiddleClickTaskbarHwnd = IntPtr.Zero;
-
-        if (!SettingsManager.Current.TaskbarAppMiddleClickMuteEnabled || string.IsNullOrWhiteSpace(appName))
+        long now = Environment.TickCount64;
+        if (!_pendingMiddleClicks.TryRemove(clickId, out PendingMiddleClick matched)
+            || IsMiddleClickExpired(now, matched.QueryTick)
+            || string.IsNullOrWhiteSpace(matched.AppName))
         {
             return;
         }
 
-        var mixer = _mainWindow.VolumeMixerWindow;
+        string appName = matched.AppName;
+        Rect anchorRect = matched.Bounds;
+        IntPtr taskbarHwnd = matched.TaskbarHwnd;
+
+        VolumeMixerWindow? mixer = _mainWindow.VolumeMixerWindow;
         if (mixer == null)
         {
             return;
         }
 
-        var sessions = ResolveAllMatchingSessions(appName, mixer.ViewModel);
+        List<AudioSessionModel> sessions = ResolveAllMatchingSessions(appName, mixer.ViewModel, allowRefresh: false);
         if (sessions.Count == 0)
         {
             return;
@@ -1005,12 +1278,12 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         // AM-5: If at least one session is unmuted, mute all; if all are muted, unmute all.
         bool targetMute = sessions.Any(s => !s.IsMuted);
-        foreach (var session in sessions)
+        foreach (AudioSessionModel session in sessions)
         {
             session.IsMuted = targetMute;
         }
 
-        var primarySession = sessions[0];
+        AudioSessionModel primarySession = sessions[0];
         if (mixer.ViewModel.IsAppFlyoutActive && mixer.ViewModel.ActiveAppDisplayName == primarySession.DisplayName)
         {
             mixer.ViewModel.IsActiveAppMuted = targetMute;
@@ -1028,46 +1301,62 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         }
     }
 
-    private static List<AudioSessionModel> ResolveAllMatchingSessions(string appName, VolumeMixerViewModel viewModel)
+    private static List<AudioSessionModel> ResolveAllMatchingSessions(string appName, VolumeMixerViewModel viewModel, bool allowRefresh = true)
     {
-        var primary = ResolveSession(appName, viewModel);
+        AudioSessionModel? primary = ResolveSession(appName, viewModel, allowRefresh);
         if (primary == null)
         {
             return [];
         }
 
         string clean = appName.Trim();
-        var candidates = viewModel.Sessions
+        List<AudioSessionModel> candidates = viewModel.Sessions
             .Where(s => s.ProcessId > 0 && !s.SessionControl.IsSystemSoundsSession)
             .ToList();
 
-        var matched = candidates.Where(s =>
-            s.ProcessId == primary.ProcessId ||
-            (!string.IsNullOrEmpty(primary.ProcessName) && s.ProcessName.Equals(primary.ProcessName, StringComparison.OrdinalIgnoreCase)) ||
-            s.DisplayName.Equals(primary.DisplayName, StringComparison.OrdinalIgnoreCase) ||
-            s.AppName.Equals(clean, StringComparison.OrdinalIgnoreCase) ||
-            s.DisplayName.Equals(clean, StringComparison.OrdinalIgnoreCase))
+        List<AudioSessionModel> matched = candidates.Where(s =>
+            s.ProcessId == primary.ProcessId
+            || (!string.IsNullOrEmpty(primary.ProcessName) && s.ProcessName.Equals(primary.ProcessName, StringComparison.OrdinalIgnoreCase))
+            || s.DisplayName.Equals(primary.DisplayName, StringComparison.OrdinalIgnoreCase)
+            || s.AppName.Equals(clean, StringComparison.OrdinalIgnoreCase)
+            || s.DisplayName.Equals(clean, StringComparison.OrdinalIgnoreCase))
             .Distinct()
             .ToList();
 
         return matched.Count > 0 ? matched : [primary];
     }
 
-    private static AudioSessionModel? ResolveSession(string appName, VolumeMixerViewModel viewModel)
+    private static AudioSessionModel? ResolveSession(string appName, VolumeMixerViewModel viewModel, bool allowRefresh = true)
     {
         if (string.IsNullOrWhiteSpace(appName)) return null;
 
-        Logger.Info($"[TaskbarAppVolume] Resolving session for '{appName}'. Current sessions count: {viewModel.Sessions.Count}");
-        foreach (var s in viewModel.Sessions)
+        if (allowRefresh)
         {
-            Logger.Info($"[TaskbarAppVolume]   Session: DisplayName='{s.DisplayName}', AppName='{s.AppName}', ProcessName='{s.ProcessName}', WindowTitle='{s.WindowTitle}', PID={s.ProcessId}");
+            Logger.Info($"[TaskbarAppVolume] Resolving session for '{appName}'. Current sessions count: {viewModel.Sessions.Count}");
+            foreach (AudioSessionModel s in viewModel.Sessions)
+            {
+                Logger.Info($"[TaskbarAppVolume]   Session: DisplayName='{s.DisplayName}', AppName='{s.AppName}', ProcessName='{s.ProcessName}', WindowTitle='{s.WindowTitle}', PID={s.ProcessId}");
+            }
+        }
+        else if (Logger.IsDebugEnabled)
+        {
+            Logger.Debug($"[TaskbarAppVolume] Resolving session (cached) for '{appName}'. Sessions={viewModel.Sessions.Count}");
         }
 
-        var session = MatchSession(appName, viewModel.Sessions);
+        AudioSessionModel? session = MatchSession(appName, viewModel.Sessions);
         if (session != null)
         {
-            Logger.Info($"[TaskbarAppVolume] Matched session: '{session.DisplayName}' (PID {session.ProcessId})");
+            if (allowRefresh)
+            {
+                Logger.Info($"[TaskbarAppVolume] Matched session: '{session.DisplayName}' (PID {session.ProcessId})");
+            }
             return session;
+        }
+
+        if (!allowRefresh)
+        {
+            Logger.Debug($"[TaskbarAppVolume] Session not in cached list for '{appName}', returning fast pass-through.");
+            return null;
         }
 
         // Try refreshing sessions once if not found
@@ -1139,5 +1428,6 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         if (_isDisposed) return;
         _isDisposed = true;
         Stop();
+        StopSnapshotTrackingIfIdle(force: true);
     }
 }

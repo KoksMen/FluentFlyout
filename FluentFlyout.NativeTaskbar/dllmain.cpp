@@ -16,6 +16,10 @@ namespace
 
     // Per-gesture state across Explorer taskbar UI threads
     volatile LONG g_interceptedMiddleDown = 0;
+    volatile LONG g_inMiddleQuery = 0;
+    volatile LONG g_lastHoverHintTick = 0;
+    volatile LONG g_middleClickSeq = 0;
+    volatile LONG g_activeMiddleClickId = 0;
 
     void CleanupSharedState()
     {
@@ -136,6 +140,128 @@ namespace
         g_hWatchdogThread = CreateThread(nullptr, 0, WatchdogThreadProc, nullptr, 0, &g_watchdogThreadId);
         return TRUE;
     }
+
+    struct ScopedCallbackRef
+    {
+        FfntSharedConfig* pConfig = nullptr;
+
+        ~ScopedCallbackRef()
+        {
+            if (pConfig != nullptr)
+            {
+                InterlockedDecrement(&pConfig->activeCallbacks);
+            }
+        }
+    };
+
+    bool TryAcquireActiveIpc(ScopedCallbackRef& guard, HWND& ipcHwndOut)
+    {
+        ipcHwndOut = nullptr;
+        InitOnceExecuteOnce(&g_initOnce, InitWatchdogOnce, nullptr, nullptr);
+
+        FfntSharedConfig* pConfig = g_pConfig;
+        if (pConfig != nullptr)
+        {
+            InterlockedIncrement(&pConfig->activeCallbacks);
+            guard.pConfig = pConfig;
+        }
+
+        if (pConfig == nullptr ||
+            InterlockedCompareExchange(&pConfig->failOpen, 0, 0) != 0 ||
+            InterlockedCompareExchange(&pConfig->shutdownRequested, 0, 0) != 0)
+        {
+            InterlockedExchange(&g_interceptedMiddleDown, 0);
+            return false;
+        }
+
+        HWND ipcHwnd = reinterpret_cast<HWND>(pConfig->ipcWindowHandle);
+        if (ipcHwnd == nullptr || !IsWindow(ipcHwnd))
+        {
+            InterlockedExchange(&g_interceptedMiddleDown, 0);
+            InterlockedExchange(&pConfig->failOpen, 1);
+            InterlockedExchange(&pConfig->enabled, 0);
+            InterlockedExchange(&pConfig->shutdownRequested, 1);
+            return false;
+        }
+
+        ipcHwndOut = ipcHwnd;
+        return true;
+    }
+
+    struct ScopedFlagReset
+    {
+        volatile LONG* pFlag = nullptr;
+
+        ~ScopedFlagReset()
+        {
+            if (pFlag != nullptr)
+            {
+                InterlockedExchange(pFlag, 0);
+            }
+        }
+    };
+
+    bool QueryIpcBool(HWND ipcHwnd, UINT msg, POINT pt, LPARAM lParam)
+    {
+        LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
+        DWORD_PTR result = FFNT_RESULT_PASS_THROUGH;
+
+        // Omit SMTO_BLOCK so Explorer's UI thread can service inbound messages without deadlocking
+        LRESULT sent = SendMessageTimeoutW(
+            ipcHwnd,
+            msg,
+            static_cast<WPARAM>(packedPt),
+            lParam,
+            SMTO_ABORTIFHUNG,
+            100,
+            &result);
+
+        return sent != 0 && result == FFNT_RESULT_INTERCEPT;
+    }
+
+    bool TryHandleMiddleDown(FfntSharedConfig* pConfig, HWND ipcHwnd, POINT pt)
+    {
+        if (InterlockedCompareExchange(&pConfig->enabled, 0, 0) != 1)
+        {
+            return false;
+        }
+
+        if (InterlockedCompareExchange(&g_inMiddleQuery, 1, 0) != 0)
+        {
+            return false;
+        }
+        ScopedFlagReset reentrancyGuard{ &g_inMiddleQuery };
+
+        LONG clickId = InterlockedIncrement(&g_middleClickSeq);
+        if (clickId == 0)
+        {
+            clickId = InterlockedIncrement(&g_middleClickSeq);
+        }
+
+        if (QueryIpcBool(ipcHwnd, WM_FFNT_QUERY_MIDDLE_DOWN, pt, static_cast<LPARAM>(clickId)))
+        {
+            InterlockedExchange(&g_activeMiddleClickId, clickId);
+            InterlockedExchange(&g_interceptedMiddleDown, 1);
+            return true;
+        }
+
+        InterlockedExchange(&g_activeMiddleClickId, 0);
+        InterlockedExchange(&g_interceptedMiddleDown, 0);
+        return false;
+    }
+
+    bool TryHandleMiddleUp(HWND ipcHwnd, POINT pt)
+    {
+        if (InterlockedCompareExchange(&g_interceptedMiddleDown, 0, 1) != 1)
+        {
+            return false;
+        }
+
+        LONG clickId = InterlockedExchange(&g_activeMiddleClickId, 0);
+        LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
+        PostMessageW(ipcHwnd, WM_FFNT_EXEC_MIDDLE_UP, static_cast<WPARAM>(packedPt), static_cast<LPARAM>(clickId));
+        return true;
+    }
 }
 
 extern "C" uint32_t __stdcall FFNT_GetContractVersion()
@@ -150,130 +276,113 @@ extern "C" LRESULT CALLBACK FFNT_GetMsgProc(int nCode, WPARAM wParam, LPARAM lPa
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
-    InitOnceExecuteOnce(&g_initOnce, InitWatchdogOnce, nullptr, nullptr);
-
-    FfntSharedConfig* pConfig = g_pConfig;
-    if (pConfig != nullptr)
+    MSG* pMsg = reinterpret_cast<MSG*>(lParam);
+    bool isPointerButtonMsg = (pMsg->message == WM_POINTERDOWN || pMsg->message == WM_POINTERUP);
+    if (!isPointerButtonMsg && pMsg->message != WM_MOUSEWHEEL)
     {
-        InterlockedIncrement(&pConfig->activeCallbacks);
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
-    MSG* pMsg = reinterpret_cast<MSG*>(lParam);
+    ScopedCallbackRef callbackGuard;
+    HWND ipcHwnd = nullptr;
+    if (!TryAcquireActiveIpc(callbackGuard, ipcHwnd))
+    {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+
+    FfntSharedConfig* pConfig = callbackGuard.pConfig;
     bool shouldPassThrough = true;
 
-    if (pConfig != nullptr &&
-        InterlockedCompareExchange(&pConfig->failOpen, 0, 0) == 0 &&
-        InterlockedCompareExchange(&pConfig->shutdownRequested, 0, 0) == 0)
+    if (isPointerButtonMsg)
     {
-        HWND ipcHwnd = reinterpret_cast<HWND>(pConfig->ipcWindowHandle);
-        if (ipcHwnd != nullptr && IsWindow(ipcHwnd))
+        bool isMiddleDown = false;
+        bool isMiddleUp = false;
+        UINT32 pointerId = GET_POINTERID_WPARAM(pMsg->wParam);
+        POINTER_INFO pi = {};
+        if (GetPointerInfo(pointerId, &pi))
         {
-            bool isMiddleDown = (pMsg->message == WM_MBUTTONDOWN);
-            bool isMiddleUp = (pMsg->message == WM_MBUTTONUP);
-
-            if (!isMiddleDown && !isMiddleUp && (pMsg->message == WM_POINTERDOWN || pMsg->message == WM_POINTERUP))
-            {
-                UINT32 pointerId = GET_POINTERID_WPARAM(pMsg->wParam);
-                POINTER_INFO pi = {};
-                if (GetPointerInfo(pointerId, &pi))
-                {
-                    if (pMsg->message == WM_POINTERDOWN && pi.ButtonChangeType == POINTER_CHANGE_THIRDBUTTON_DOWN)
-                    {
-                        isMiddleDown = true;
-                    }
-                    else if (pMsg->message == WM_POINTERUP && pi.ButtonChangeType == POINTER_CHANGE_THIRDBUTTON_UP)
-                    {
-                        isMiddleUp = true;
-                    }
-                }
-            }
-
-            if (isMiddleUp &&
-                InterlockedCompareExchange(&g_interceptedMiddleDown, 0, 1) == 1)
-            {
-                POINT pt = pMsg->pt;
-                LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
-                PostMessageW(ipcHwnd, WM_FFNT_EXEC_MIDDLE_UP, static_cast<WPARAM>(packedPt), reinterpret_cast<LPARAM>(pMsg->hwnd));
-                pMsg->message = WM_NULL;
-                shouldPassThrough = false;
-            }
-            else if (isMiddleDown &&
-                     InterlockedCompareExchange(&pConfig->enabled, 0, 0) == 1 &&
-                     InterlockedCompareExchange(&pConfig->failOpen, 0, 0) == 0 &&
-                     InterlockedCompareExchange(&pConfig->shutdownRequested, 0, 0) == 0)
-            {
-                POINT pt = pMsg->pt;
-                LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
-                DWORD_PTR result = FFNT_RESULT_PASS_THROUGH;
-
-                LRESULT sent = SendMessageTimeoutW(
-                    ipcHwnd,
-                    WM_FFNT_QUERY_MIDDLE_DOWN,
-                    static_cast<WPARAM>(packedPt),
-                    reinterpret_cast<LPARAM>(pMsg->hwnd),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    250,
-                    &result);
-
-                if (sent != 0 && result == FFNT_RESULT_INTERCEPT)
-                {
-                    InterlockedExchange(&g_interceptedMiddleDown, 1);
-                    pMsg->message = WM_NULL;
-                    shouldPassThrough = false;
-                }
-                else
-                {
-                    InterlockedExchange(&g_interceptedMiddleDown, 0);
-                }
-            }
-            else if (pMsg->message == WM_MOUSEWHEEL &&
-                     InterlockedCompareExchange(&pConfig->wheelEnabled, 0, 0) == 1 &&
-                     InterlockedCompareExchange(&pConfig->failOpen, 0, 0) == 0 &&
-                     InterlockedCompareExchange(&pConfig->shutdownRequested, 0, 0) == 0)
-            {
-                POINT pt = pMsg->pt;
-                LPARAM packedPt = MAKELPARAM(pt.x, pt.y);
-                short wheelDelta = GET_WHEEL_DELTA_WPARAM(pMsg->wParam);
-                DWORD_PTR result = FFNT_RESULT_PASS_THROUGH;
-
-                LRESULT sent = SendMessageTimeoutW(
-                    ipcHwnd,
-                    WM_FFNT_QUERY_WHEEL,
-                    static_cast<WPARAM>(packedPt),
-                    static_cast<LPARAM>(wheelDelta),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    250,
-                    &result);
-
-                if (sent != 0 && result == FFNT_RESULT_INTERCEPT)
-                {
-                    pMsg->message = WM_NULL;
-                    shouldPassThrough = false;
-                }
-            }
+            isMiddleDown = (pMsg->message == WM_POINTERDOWN && pi.ButtonChangeType == POINTER_CHANGE_THIRDBUTTON_DOWN);
+            isMiddleUp = (pMsg->message == WM_POINTERUP && pi.ButtonChangeType == POINTER_CHANGE_THIRDBUTTON_UP);
         }
-        else
+
+        if (isMiddleUp && TryHandleMiddleUp(ipcHwnd, pMsg->pt))
         {
-            InterlockedExchange(&g_interceptedMiddleDown, 0);
-            // Connection broken: enforce fail-open and request shutdown
-            InterlockedExchange(&pConfig->failOpen, 1);
-            InterlockedExchange(&pConfig->enabled, 0);
-            InterlockedExchange(&pConfig->shutdownRequested, 1);
+            pMsg->message = WM_NULL;
+            shouldPassThrough = false;
+        }
+        else if (isMiddleDown && TryHandleMiddleDown(pConfig, ipcHwnd, pMsg->pt))
+        {
+            pMsg->message = WM_NULL;
+            shouldPassThrough = false;
         }
     }
-    else
+    else if (pMsg->message == WM_MOUSEWHEEL &&
+             InterlockedCompareExchange(&pConfig->wheelEnabled, 0, 0) == 1)
     {
-        InterlockedExchange(&g_interceptedMiddleDown, 0);
-    }
-
-    if (pConfig != nullptr)
-    {
-        InterlockedDecrement(&pConfig->activeCallbacks);
+        short wheelDelta = GET_WHEEL_DELTA_WPARAM(pMsg->wParam);
+        if (QueryIpcBool(ipcHwnd, WM_FFNT_QUERY_WHEEL, pMsg->pt, static_cast<LPARAM>(wheelDelta)))
+        {
+            pMsg->message = WM_NULL;
+            shouldPassThrough = false;
+        }
     }
 
     if (!shouldPassThrough)
     {
         return 0;
+    }
+
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+extern "C" LRESULT CALLBACK FFNT_MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode != HC_ACTION || lParam == 0)
+    {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+
+    if (wParam == WM_MOUSEMOVE)
+    {
+        DWORD now = GetTickCount();
+        DWORD prev = static_cast<DWORD>(InterlockedCompareExchange(&g_lastHoverHintTick, 0, 0));
+        if (static_cast<DWORD>(now - prev) >= 50 &&
+            InterlockedCompareExchange(&g_lastHoverHintTick, static_cast<LONG>(now), static_cast<LONG>(prev)) == static_cast<LONG>(prev))
+        {
+            ScopedCallbackRef callbackGuard;
+            HWND ipcHwnd = nullptr;
+            if (TryAcquireActiveIpc(callbackGuard, ipcHwnd) &&
+                (InterlockedCompareExchange(&callbackGuard.pConfig->enabled, 0, 0) == 1 ||
+                 InterlockedCompareExchange(&callbackGuard.pConfig->wheelEnabled, 0, 0) == 1))
+            {
+                const MOUSEHOOKSTRUCT* pMove = reinterpret_cast<const MOUSEHOOKSTRUCT*>(lParam);
+                LPARAM packedPt = MAKELPARAM(pMove->pt.x, pMove->pt.y);
+                PostMessageW(ipcHwnd, WM_FFNT_HOVER_HINT, static_cast<WPARAM>(packedPt), reinterpret_cast<LPARAM>(pMove->hwnd));
+            }
+        }
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+
+    if (wParam != WM_MBUTTONDOWN && wParam != WM_MBUTTONDBLCLK && wParam != WM_MBUTTONUP)
+    {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+
+    ScopedCallbackRef callbackGuard;
+    HWND ipcHwnd = nullptr;
+    if (!TryAcquireActiveIpc(callbackGuard, ipcHwnd))
+    {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+
+    const MOUSEHOOKSTRUCT* pMhs = reinterpret_cast<const MOUSEHOOKSTRUCT*>(lParam);
+    bool suppress = (wParam == WM_MBUTTONUP)
+        ? TryHandleMiddleUp(ipcHwnd, pMhs->pt)
+        : TryHandleMiddleDown(callbackGuard.pConfig, ipcHwnd, pMhs->pt);
+
+    if (suppress)
+    {
+        return 1;
     }
 
     return CallNextHookEx(nullptr, nCode, wParam, lParam);

@@ -17,11 +17,13 @@ public sealed partial class NativeTaskbarBridge : IDisposable
 {
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
-    private const uint ContractVersion = 2;
+    private const uint ContractVersion = 4;
     private const int WhGetMessage = 3;
+    private const int WhMouse = 7;
     private const int WmFfntQueryMiddleDown = 0x8000 + 0x401;
     private const int WmFfntExecMiddleUp = 0x8000 + 0x402;
     private const int WmFfntQueryWheel = 0x8000 + 0x403;
+    private const int WmFfntHoverHint = 0x8000 + 0x404;
     private const int ResultPassThrough = 0;
     private const int ResultIntercept = 1;
     private const string DllFileName = "FluentFlyout.NativeTaskbar.dll";
@@ -70,9 +72,10 @@ public sealed partial class NativeTaskbarBridge : IDisposable
     private static readonly object ActiveInstancesLock = new();
     private static readonly List<WeakReference<NativeTaskbarBridge>> ActiveInstances = new();
 
-    private readonly Func<Point, bool> _onQueryMiddleDown;
-    private readonly Action<Point> _onExecMiddleUp;
+    private readonly Func<Point, int, bool> _onQueryMiddleDown;
+    private readonly Action<int> _onExecMiddleUp;
     private readonly Func<Point, int, bool>? _onQueryWheel;
+    private readonly Action<Point>? _onHoverHint;
     private bool _middleClickEnabled = true;
     private bool _wheelEnabled;
 
@@ -88,13 +91,15 @@ public sealed partial class NativeTaskbarBridge : IDisposable
     public string? LastErrorReason { get; private set; }
 
     public NativeTaskbarBridge(
-        Func<Point, bool> onQueryMiddleDown,
-        Action<Point> onExecMiddleUp,
-        Func<Point, int, bool>? onQueryWheel = null)
+        Func<Point, int, bool> onQueryMiddleDown,
+        Action<int> onExecMiddleUp,
+        Func<Point, int, bool>? onQueryWheel = null,
+        Action<Point>? onHoverHint = null)
     {
         _onQueryMiddleDown = onQueryMiddleDown;
         _onExecMiddleUp = onExecMiddleUp;
         _onQueryWheel = onQueryWheel;
+        _onHoverHint = onHoverHint;
         lock (ActiveInstancesLock)
         {
             ActiveInstances.Add(new WeakReference<NativeTaskbarBridge>(this));
@@ -239,8 +244,9 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             }
 
             IntPtr verPtr = GetProcAddress(_nativeModule, "FFNT_GetContractVersion");
-            IntPtr procPtr = GetProcAddress(_nativeModule, "FFNT_GetMsgProc");
-            if (verPtr == IntPtr.Zero || procPtr == IntPtr.Zero)
+            IntPtr getMsgProcPtr = GetProcAddress(_nativeModule, "FFNT_GetMsgProc");
+            IntPtr mouseProcPtr = GetProcAddress(_nativeModule, "FFNT_MouseProc");
+            if (verPtr == IntPtr.Zero || getMsgProcPtr == IntPtr.Zero || mouseProcPtr == IntPtr.Zero)
             {
                 LastErrorReason = "Missing required exports in native DLL.";
                 Logger.Error($"[NativeTaskbar] {LastErrorReason}");
@@ -284,10 +290,19 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             List<uint> targetThreadIds = GetExplorerTaskbarThreadIds(explorerPid, explorerThreadId);
             foreach (uint threadId in targetThreadIds)
             {
-                IntPtr hook = SetWindowsHookEx(WhGetMessage, procPtr, _nativeModule, threadId);
-                if (hook == IntPtr.Zero)
+                IntPtr getMsgHook = SetWindowsHookEx(WhGetMessage, getMsgProcPtr, _nativeModule, threadId);
+                IntPtr mouseHook = SetWindowsHookEx(WhMouse, mouseProcPtr, _nativeModule, threadId);
+                if (getMsgHook == IntPtr.Zero || mouseHook == IntPtr.Zero)
                 {
                     int win32Error = Marshal.GetLastWin32Error();
+                    if (getMsgHook != IntPtr.Zero)
+                    {
+                        UnhookWindowsHookEx(getMsgHook);
+                    }
+                    if (mouseHook != IntPtr.Zero)
+                    {
+                        UnhookWindowsHookEx(mouseHook);
+                    }
                     if (_hooks.Count == 0)
                     {
                         LastErrorReason = $"SetWindowsHookEx failed (Win32 {win32Error}).";
@@ -296,14 +311,15 @@ public sealed partial class NativeTaskbarBridge : IDisposable
                         return false;
                     }
 
-                    Logger.Warn($"[NativeTaskbar] Failed to attach hook to secondary Explorer thread {threadId} (Win32 {win32Error}).");
+                    Logger.Warn($"[NativeTaskbar] Failed to attach hooks to secondary Explorer thread {threadId} (Win32 {win32Error}).");
                     continue;
                 }
 
-                _hooks.Add((hook, threadId));
+                _hooks.Add((getMsgHook, threadId));
+                _hooks.Add((mouseHook, threadId));
             }
 
-            Logger.Info($"[NativeTaskbar] Attached to explorer.exe PID {explorerPid}, threads [{string.Join(", ", _hooks.Select(h => h.ThreadId))}].");
+            Logger.Info($"[NativeTaskbar] Attached to explorer.exe PID {explorerPid}, threads [{string.Join(", ", _hooks.Select(h => h.ThreadId).Distinct())}].");
             return true;
         }
         catch (Exception ex)
@@ -365,7 +381,7 @@ public sealed partial class NativeTaskbarBridge : IDisposable
             }
         }
 
-        foreach ((IntPtr _, uint threadId) in _hooks)
+        foreach (uint threadId in _hooks.Select(h => h.ThreadId).Distinct())
         {
             if (threadId != 0)
             {
@@ -464,9 +480,11 @@ public sealed partial class NativeTaskbarBridge : IDisposable
         {
             handled = true;
             Point pt = UnpackPoint(wParam);
+            int clickId = unchecked((int)lParam.ToInt64());
             try
             {
-                return _onQueryMiddleDown(pt) ? new IntPtr(ResultIntercept) : new IntPtr(ResultPassThrough);
+                bool res = _onQueryMiddleDown(pt, clickId);
+                return res ? new IntPtr(ResultIntercept) : new IntPtr(ResultPassThrough);
             }
             catch (Exception ex)
             {
@@ -478,10 +496,10 @@ public sealed partial class NativeTaskbarBridge : IDisposable
         if (msg == WmFfntExecMiddleUp)
         {
             handled = true;
-            Point pt = UnpackPoint(wParam);
+            int clickId = unchecked((int)lParam.ToInt64());
             try
             {
-                _onExecMiddleUp(pt);
+                _onExecMiddleUp(clickId);
             }
             catch (Exception ex)
             {
@@ -505,6 +523,21 @@ public sealed partial class NativeTaskbarBridge : IDisposable
                 Logger.Error(ex, "[NativeTaskbar] Error querying wheel target.");
             }
             return new IntPtr(intercept ? ResultIntercept : ResultPassThrough);
+        }
+
+        if (msg == WmFfntHoverHint)
+        {
+            handled = true;
+            Point pt = UnpackPoint(wParam);
+            try
+            {
+                _onHoverHint?.Invoke(pt);
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug(ex, "[NativeTaskbar] Error handling taskbar hover hint.");
+            }
+            return IntPtr.Zero;
         }
 
         return IntPtr.Zero;
