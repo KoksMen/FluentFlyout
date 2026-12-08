@@ -93,6 +93,10 @@ public partial class VolumeMixerWindow : MicaWindow
     private long _lastFlyoutTime = 0;
 
     private readonly TimeSpan _flyoutCooldown = TimeSpan.FromMilliseconds(100);
+    private bool _blurApplied;
+    private bool _blurAppliedAcrylic;
+    private uint _blurAppliedOpacity;
+    private int _blurAppliedTheme;
 
 
 
@@ -276,27 +280,18 @@ public void HideFlyout()
 
             _isHiding = false;
 
-            if (SettingsManager.Current.VolumeMixerAcrylicWindowEnabled)
+            ApplyBackdropBlurIfNeeded();
 
+
+
+            if (ViewModel.IsExpanded)
             {
-
-                WindowBlurHelper.EnableBlur(this);
-
+                ViewModel.OnPollTick(null, EventArgs.Empty);
             }
-
-            else
-
+            else if (!ViewModel.IsAppFlyoutActive && !ViewModel.IsRecentlyAdjustedInternally)
             {
-
-                WindowBlurHelper.DisableBlur(this);
-
+                ViewModel.SyncMasterFromDevice();
             }
-
-
-
-            // refresh all data
-
-            ViewModel.OnPollTick(null, EventArgs.Empty);
 
 
 
@@ -346,41 +341,56 @@ public void HideFlyout()
 
 
 
+        ResetFlyoutAutoHideTimer();
+    }
+
+    private void ApplyBackdropBlurIfNeeded()
+    {
+        bool acrylicEnabled = SettingsManager.Current.VolumeMixerAcrylicWindowEnabled;
+        uint blurOpacity = SettingsManager.Current.IsPremiumUnlocked
+            ? Math.Clamp(SettingsManager.Current.AcrylicBlurOpacity, 0u, 255u)
+            : 175u;
+        int theme = SettingsManager.Current.AppTheme;
+
+        if (_blurApplied
+            && _blurAppliedAcrylic == acrylicEnabled
+            && _blurAppliedTheme == theme
+            && (!acrylicEnabled || _blurAppliedOpacity == blurOpacity))
+        {
+            return;
+        }
+
+        _blurApplied = true;
+        _blurAppliedAcrylic = acrylicEnabled;
+        _blurAppliedOpacity = blurOpacity;
+        _blurAppliedTheme = theme;
+
+        if (acrylicEnabled)
+        {
+            WindowBlurHelper.EnableBlur(this);
+        }
+        else
+        {
+            WindowBlurHelper.DisableBlur(this);
+        }
+    }
+
+    private async void ResetFlyoutAutoHideTimer()
+    {
         _cts.Cancel();
 
         _cts = new CancellationTokenSource();
 
-        var token = _cts.Token;
-
-
+        CancellationToken token = _cts.Token;
 
         try
-
         {
-
             while (!token.IsCancellationRequested)
-
             {
-
-                await Task.Delay(100, token); // check if mouse is over every 100ms
-
-
-                // update master volume again because it can be slow to update when coming from a hardware key press
-
-                if (_isTaskbarApp)
-                {
-                    MainWindow.DismissTaskbarThumbnails(_currentAnchorRect);
-                }
-
-                ViewModel.SyncMasterFromDevice();
-
-
-
-                // If expanded, do not auto-close on mouse leave; stay open until focus shifts
-
+                // If expanded, check mouse/focus frequently; otherwise wait stay-duration directly before closing
                 if (ViewModel.IsExpanded)
-
                 {
+                    await Task.Delay(100, token);
 
                     IntPtr fgHwnd = GetForegroundWindow();
 
@@ -423,81 +433,50 @@ public void HideFlyout()
                     }
 
                     continue;
-
                 }
-
-
 
                 bool mouseOverThis = WindowHelper.IsMouseOverWindow(this);
-
                 bool mouseOverMedia = SettingsManager.Current.VolumeControlAboveMediaFlyout
-
                     && _mainWindow.Visibility == Visibility.Visible
-
                     && WindowHelper.IsMouseOverWindow(_mainWindow); // sync with media flyout
 
-
-
-                if (!mouseOverThis && !mouseOverMedia)
-
+                if (mouseOverThis || mouseOverMedia)
                 {
-
-                    await Task.Delay(SettingsManager.Current.VolumeControlDuration, token);
-
-
-
-                    mouseOverThis = WindowHelper.IsMouseOverWindow(this);
-
-                    mouseOverMedia = SettingsManager.Current.VolumeControlAboveMediaFlyout
-
-                        && _mainWindow.Visibility == Visibility.Visible
-
-                        && WindowHelper.IsMouseOverWindow(_mainWindow);
-
-
-
-                    if (!mouseOverThis && !mouseOverMedia)
-
+                    await Task.Delay(100, token);
+                    if (!ViewModel.IsAppFlyoutActive && !ViewModel.IsRecentlyAdjustedInternally)
                     {
-
-                        _mainWindow.CloseAnimation(this);
-
-                        _isHiding = true;
-
-                        await Task.Delay(MainWindow.getDuration());
-
-                        if (_isHiding == false) return;
-
-
-
-                        WindowHelper.SetVisibility(this, false);
-
-                        ViewModel.IsExpanded = false;
-
-                        ViewModel.SetFlyoutApp(null);
-
-                        _currentAnchorRect = null;
-
-                        _isHiding = true;
-
-                        break;
-
+                        ViewModel.SyncMasterFromDevice();
                     }
-
+                    continue;
                 }
 
+                await Task.Delay(SettingsManager.Current.VolumeControlDuration, token);
+
+                mouseOverThis = WindowHelper.IsMouseOverWindow(this);
+                mouseOverMedia = SettingsManager.Current.VolumeControlAboveMediaFlyout
+                    && _mainWindow.Visibility == Visibility.Visible
+                    && WindowHelper.IsMouseOverWindow(_mainWindow);
+
+                if (!mouseOverThis && !mouseOverMedia)
+                {
+                    _mainWindow.CloseAnimation(this);
+                    _isHiding = true;
+                    await Task.Delay(MainWindow.getDuration());
+                    if (_isHiding == false) return;
+
+                    WindowHelper.SetVisibility(this, false);
+                    ViewModel.IsExpanded = false;
+                    ViewModel.SetFlyoutApp(null);
+                    _currentAnchorRect = null;
+                    _isHiding = true;
+                    break;
+                }
             }
-
         }
-
         catch (TaskCanceledException)
-
         {
-
             // do nothing
-
         }
-
     }
 
 
@@ -548,21 +527,7 @@ public void HideFlyout()
 
 
 
-        if (SettingsManager.Current.VolumeMixerAcrylicWindowEnabled)
-
-        {
-
-            WindowBlurHelper.EnableBlur(this);
-
-        }
-
-        else
-
-        {
-
-            WindowBlurHelper.DisableBlur(this);
-
-        }
+        ApplyBackdropBlurIfNeeded();
 
 
 
@@ -1393,7 +1358,7 @@ public void HideFlyout()
 
         float stepFraction = (SettingsManager.Current.VolumeScrollStep > 0 ? SettingsManager.Current.VolumeScrollStep : 2) / 100f;
 
-        float step = (e.Delta > 0 ? 1 : -1) * stepFraction;
+        float step = (e.Delta / 120f) * stepFraction;
 
 
 
@@ -1419,7 +1384,7 @@ public void HideFlyout()
 
         {
 
-            ShowFlyout();
+            ResetFlyoutAutoHideTimer();
 
         }
 

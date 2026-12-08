@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using NLog;
@@ -18,12 +19,44 @@ namespace FluentFlyoutWPF.Classes.Services;
 public static class UpdateCheckerService
 {
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+    private const string FallbackAppVersion = "2.15.0-f3.0.0";
 
-    public const string CurrentAppVersion = "2.15.0-f2.3.0";
+    public static string CurrentAppVersion { get; } = ResolveCurrentAppVersion();
     public const string GitHubRepoOwner = "KoksMen";
     public const string GitHubRepoName = "FluentFlyout";
     public static string ReleasesApiUrl => $"https://api.github.com/repos/{GitHubRepoOwner}/{GitHubRepoName}/releases/latest";
     public static string ReleasesWebUrl => $"https://github.com/{GitHubRepoOwner}/{GitHubRepoName}/releases";
+
+    private static string ResolveCurrentAppVersion()
+    {
+        Assembly assembly = Assembly.GetEntryAssembly() ?? typeof(UpdateCheckerService).Assembly;
+        string? infoVersion = assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+
+        string normalized = StripBuildMetadata(infoVersion);
+        if (!string.IsNullOrWhiteSpace(normalized))
+        {
+            return normalized;
+        }
+
+        Version? asmVersion = assembly.GetName().Version;
+        return asmVersion != null
+            ? $"{asmVersion.Major}.{asmVersion.Minor}.{asmVersion.Build}"
+            : FallbackAppVersion;
+    }
+
+    private static string StripBuildMetadata(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = version.Trim().TrimStart('v', 'V');
+        int plusIndex = trimmed.IndexOf('+');
+        return plusIndex >= 0 ? trimmed.Substring(0, plusIndex) : trimmed;
+    }
 
     private static readonly Lazy<HttpClient> _httpClientLazy = new(() =>
     {
@@ -337,15 +370,15 @@ exit
     {
         try
         {
-            if (ForkVersion.TryParse(currentVersion, out var current) &&
-                ForkVersion.TryParse(newestVersion, out var newest))
+            if (ForkVersion.TryParse(currentVersion, out ForkVersion current) &&
+                ForkVersion.TryParse(newestVersion, out ForkVersion newest))
             {
                 return newest.CompareTo(current) > 0;
             }
 
             // Fallback to standard Version.Parse
-            var curVer = Version.Parse(currentVersion.Trim().TrimStart('v', 'V'));
-            var newVer = Version.Parse(newestVersion.Trim().TrimStart('v', 'V'));
+            Version curVer = Version.Parse(StripBuildMetadata(currentVersion));
+            Version newVer = Version.Parse(StripBuildMetadata(newestVersion));
             return newVer > curVer;
         }
         catch (Exception ex)
@@ -369,26 +402,25 @@ exit
         public static bool TryParse(string? input, out ForkVersion result)
         {
             result = default;
-            if (string.IsNullOrWhiteSpace(input)) return false;
+            string normalized = StripBuildMetadata(input);
+            if (string.IsNullOrWhiteSpace(normalized)) return false;
 
-            input = input.Trim().TrimStart('v', 'V');
-
-            string baseStr = input;
+            string baseStr = normalized;
             string forkStr = "0.0.0";
 
-            int dashIndex = input.IndexOf('-');
+            int dashIndex = normalized.IndexOf('-');
             if (dashIndex >= 0)
             {
-                baseStr = input.Substring(0, dashIndex);
-                forkStr = input.Substring(dashIndex + 1).TrimStart('f', 'F');
+                baseStr = normalized.Substring(0, dashIndex);
+                forkStr = normalized.Substring(dashIndex + 1).TrimStart('f', 'F');
             }
 
-            if (!Version.TryParse(baseStr, out var baseVer))
+            if (!Version.TryParse(baseStr, out Version? baseVer))
             {
                 return false;
             }
 
-            if (!Version.TryParse(forkStr, out var forkVer))
+            if (!Version.TryParse(forkStr, out Version? forkVer))
             {
                 forkVer = new Version(0, 0, 0);
             }

@@ -31,10 +31,13 @@ public partial class VolumeMixerViewModel : ObservableObject, IDisposable
     private DispatcherTimer? _pollTimer;
     private bool _isUpdatingFromDevice;
     private bool _isUpdatingFromMicDevice;
+    private bool _isUpdatingFromSession;
     private bool _isRefreshingDevices;
 
     private long _lastInternalVolumeChangeTime;
     private long _lastInternalMicVolumeChangeTime;
+
+    public bool IsRecentlyAdjustedInternally => (Environment.TickCount64 - _lastInternalVolumeChangeTime) < 500;
 
     public event EventHandler? MasterVolumeNotificationReceived;
     public event EventHandler<bool>? MasterMuteNotificationReceived;
@@ -94,14 +97,19 @@ public partial class VolumeMixerViewModel : ObservableObject, IDisposable
 
     public void SetFlyoutApp(AudioSessionModel? session)
     {
+        if (session != null && ReferenceEquals(_activeFlyoutSession, session) && IsAppFlyoutActive)
+        {
+            UpdateActiveAppVolumeDisplay(session);
+            return;
+        }
+
         _activeFlyoutSession = session;
         if (session != null)
         {
             IsAppFlyoutActive = true;
             ActiveAppDisplayName = session.DisplayName;
             ActiveAppIcon = session.Icon;
-            ActiveAppVolume = session.Volume;
-            IsActiveAppMuted = session.IsMuted;
+            UpdateActiveAppVolumeDisplay(session);
         }
         else
         {
@@ -111,12 +119,47 @@ public partial class VolumeMixerViewModel : ObservableObject, IDisposable
         }
     }
 
+    public void UpdateActiveAppVolumeDisplay(AudioSessionModel session)
+    {
+        if (!ReferenceEquals(_activeFlyoutSession, session))
+        {
+            return;
+        }
+
+        _isUpdatingFromSession = true;
+        try
+        {
+            if (MathF.Abs(ActiveAppVolume - session.Volume) > 0.0005f)
+            {
+                ActiveAppVolume = session.Volume;
+            }
+            if (IsActiveAppMuted != session.IsMuted)
+            {
+                IsActiveAppMuted = session.IsMuted;
+            }
+        }
+        finally
+        {
+            _isUpdatingFromSession = false;
+        }
+    }
+
     partial void OnActiveAppVolumeChanged(float value)
     {
-        if (_activeFlyoutSession != null)
+        if (_isUpdatingFromSession || _activeFlyoutSession == null)
         {
-            _activeFlyoutSession.Volume = value;
+            return;
+        }
+
+        _activeFlyoutSession.Volume = value;
+        _isUpdatingFromSession = true;
+        try
+        {
             IsActiveAppMuted = _activeFlyoutSession.IsMuted;
+        }
+        finally
+        {
+            _isUpdatingFromSession = false;
         }
     }
 
@@ -125,8 +168,7 @@ public partial class VolumeMixerViewModel : ObservableObject, IDisposable
         if (_activeFlyoutSession != null)
         {
             _activeFlyoutSession.AdjustVolume(delta);
-            ActiveAppVolume = _activeFlyoutSession.Volume;
-            IsActiveAppMuted = _activeFlyoutSession.IsMuted;
+            UpdateActiveAppVolumeDisplay(_activeFlyoutSession);
         }
     }
 
@@ -136,7 +178,7 @@ public partial class VolumeMixerViewModel : ObservableObject, IDisposable
         if (_activeFlyoutSession != null)
         {
             _activeFlyoutSession.IsMuted = !_activeFlyoutSession.IsMuted;
-            IsActiveAppMuted = _activeFlyoutSession.IsMuted;
+            UpdateActiveAppVolumeDisplay(_activeFlyoutSession);
             if (SettingsManager.Current.MuteConfirmationSoundEnabled)
             {
                 SoundFeedbackHelper.PlayMuteFeedback(IsActiveAppMuted);
@@ -629,16 +671,21 @@ public partial class VolumeMixerViewModel : ObservableObject, IDisposable
 
     public void AdjustMasterVolume(float delta)
     {
-        _lastInternalVolumeChangeTime = Environment.TickCount64;
+        long now = Environment.TickCount64;
+        bool useCachedCurrent = (now - _lastInternalVolumeChangeTime) < 150;
+        _lastInternalVolumeChangeTime = now;
         if (_device == null)
         {
             AttachDevice(AudioDeviceMonitor.Instance.GetDefaultRenderDevice());
             if (_device == null) return;
+            useCachedCurrent = false;
         }
 
         try
         {
-            float current = _device.AudioEndpointVolume.MasterVolumeLevelScalar;
+            float current = useCachedCurrent
+                ? MasterVolume
+                : _device.AudioEndpointVolume.MasterVolumeLevelScalar;
             float newVolume = Math.Clamp(current + delta, 0f, 1f);
             newVolume = MathF.Round(newVolume * 100f) / 100f;
 

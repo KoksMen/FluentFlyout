@@ -1164,6 +1164,10 @@ public partial class MainWindow : MicaWindow
 
 
 
+    private static long _lastThumbnailEnumDismissTick;
+    private static IntPtr _lastThumbnailDismissHwnd;
+    private static Rect? _lastThumbnailDismissAnchor;
+
     internal static void DismissTaskbarThumbnails(Rect? anchorRect = null, IntPtr taskbarHwnd = default)
     {
         try
@@ -1177,6 +1181,17 @@ public partial class MainWindow : MicaWindow
                 NativeMethods.PostMessage(taskbarHwnd, NativeMethods.WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
                 NativeMethods.PostMessage(taskbarHwnd, NativeMethods.WM_MOUSELEAVE, IntPtr.Zero, IntPtr.Zero);
             }
+
+            long now = Environment.TickCount64;
+            bool sameAnchor = !anchorRect.HasValue || _lastThumbnailDismissAnchor == anchorRect;
+            if (_lastThumbnailDismissHwnd == taskbarHwnd && sameAnchor && (now - _lastThumbnailEnumDismissTick) < 100)
+            {
+                return;
+            }
+
+            _lastThumbnailEnumDismissTick = now;
+            _lastThumbnailDismissHwnd = taskbarHwnd;
+            _lastThumbnailDismissAnchor = anchorRect;
 
             IntPtr secondaryTray = NativeMethods.FindWindow("Shell_SecondaryTrayWnd", null);
             if (secondaryTray != IntPtr.Zero)
@@ -5425,41 +5440,22 @@ public partial class MainWindow : MicaWindow
 
 
     public void AdjustMasterVolumeFromWheel(int delta)
-
     {
-
         volumeMixerWindow ??= new VolumeMixerWindow();
 
-
-
         float stepFraction = Math.Clamp(SettingsManager.Current.VolumeScrollStep, 1, 20) / 100.0f;
-
         _volumeScrollAccumulator += (delta / 120.0f) * stepFraction;
-
-        if (MathF.Abs(_volumeScrollAccumulator) >= 0.01f)
-
+        float quantizedStep = MathF.Truncate(_volumeScrollAccumulator * 100f) / 100f;
+        if (MathF.Abs(quantizedStep) >= 0.01f)
         {
-
-            float step = _volumeScrollAccumulator;
-
-            _volumeScrollAccumulator = 0f;
-
-
-
-            volumeMixerWindow.ViewModel.AdjustMasterVolume(step);
-
-
+            _volumeScrollAccumulator -= quantizedStep;
+            volumeMixerWindow.ViewModel.AdjustMasterVolume(quantizedStep);
 
             if (!volumeMixerWindow.IsTaskbarAnchored && !volumeMixerWindow.ViewModel.IsExpanded && SettingsManager.Current.VolumeControlEnabled)
-
             {
-
                 volumeMixerWindow.ShowFlyout();
-
             }
-
         }
-
     }
 
 

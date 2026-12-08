@@ -14,6 +14,7 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Threading;
 using static FluentFlyout.Classes.NativeMethods;
 
 namespace FluentFlyoutWPF.Classes.Services;
@@ -56,6 +57,13 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
     private AudioSessionModel? _cachedSession;
     private long _lastHoverTick;
     private bool _cachedSessionResolved;
+    private int _pendingAppScrollDelta;
+    private int _appScrollDispatchPending;
+    private POINT _pendingAppScrollPoint;
+    private IntPtr _pendingAppScrollTaskbarHwnd;
+    private float _appScrollAccumulator;
+    private int _pendingMasterWheelDelta;
+    private int _masterWheelDispatchPending;
 
     private static readonly HashSet<string> SystemTaskbarNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -139,6 +147,10 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         StopNativeMiddleClickMute();
         StopSnapshotTrackingIfIdle();
+        Interlocked.Exchange(ref _appScrollDispatchPending, 0);
+        Interlocked.Exchange(ref _pendingAppScrollDelta, 0);
+        Interlocked.Exchange(ref _masterWheelDispatchPending, 0);
+        Interlocked.Exchange(ref _pendingMasterWheelDelta, 0);
     }
 
     public bool StartNativeMiddleClickMute()
@@ -375,13 +387,14 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
                 }
             }
 
-            MainWindow.DismissTaskbarThumbnails(null, taskbarHwnd);
+            _pendingAppScrollPoint = pt;
+            _pendingAppScrollTaskbarHwnd = taskbarHwnd;
+            Interlocked.Add(ref _pendingAppScrollDelta, delta);
 
-            // Dispatch scroll to UI thread non-blockingly
-            _mainWindow.Dispatcher.InvokeAsync(() =>
+            if (Interlocked.CompareExchange(ref _appScrollDispatchPending, 1, 0) == 0)
             {
-                ProcessTaskbarScroll(pt, delta, taskbarHwnd);
-            });
+                _mainWindow.Dispatcher.BeginInvoke(ProcessPendingTaskbarScroll, DispatcherPriority.Input);
+            }
 
             return true;
         }
@@ -392,7 +405,19 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         }
     }
 
-    private void ProcessTaskbarScroll(POINT pt, short delta, IntPtr taskbarHwnd)
+    private void ProcessPendingTaskbarScroll()
+    {
+        Interlocked.Exchange(ref _appScrollDispatchPending, 0);
+        int delta = Interlocked.Exchange(ref _pendingAppScrollDelta, 0);
+        if (_isDisposed || delta == 0 || !SettingsManager.Current.TaskbarAppVolumeScrollEnabled)
+        {
+            return;
+        }
+
+        ProcessTaskbarScroll(_pendingAppScrollPoint, delta, _pendingAppScrollTaskbarHwnd);
+    }
+
+    private void ProcessTaskbarScroll(POINT pt, int delta, IntPtr taskbarHwnd)
     {
         VolumeMixerWindow? mixer = _mainWindow.VolumeMixerWindow;
         if (mixer == null)
@@ -405,16 +430,20 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         // 1. Check if point is inside cached taskbar button (only for single button sized bounds)
         bool isButtonSized = _cachedBounds.Width > 0 && _cachedBounds.Width <= 240 && _cachedBounds.Height > 0 && _cachedBounds.Height <= 80;
-        bool useCache = _cachedBounds != Rect.Empty 
+        bool useCache = _cachedBounds != Rect.Empty
                         && isButtonSized
-                        && _cachedBounds.Contains(point) 
-                        && (now - _lastHoverTick) < 400;
+                        && _cachedBounds.Contains(point)
+                        && (now - _lastHoverTick) < 1000;
 
         Rect anchorRect = _cachedBounds;
         string? appName = _cachedAppName;
         AudioSessionModel? session = _cachedSession;
 
-        if (!useCache)
+        if (useCache)
+        {
+            _lastHoverTick = now;
+        }
+        else
         {
             bool matchedSnapshot = TryFindSnapshotButton(taskbarHwnd, point, out appName, out anchorRect);
             if (!matchedSnapshot)
@@ -424,16 +453,27 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             }
             bool newIsButtonSized = anchorRect.Width > 0 && anchorRect.Width <= 240 && anchorRect.Height > 0 && anchorRect.Height <= 80;
             _cachedBounds = newIsButtonSized ? anchorRect : Rect.Empty;
+            if (!string.Equals(_cachedAppName, appName, StringComparison.OrdinalIgnoreCase))
+            {
+                _appScrollAccumulator = 0f;
+            }
             _cachedAppName = appName;
             _lastHoverTick = now;
             session = null;
             _cachedSession = null;
             _cachedSessionResolved = false;
-            Logger.Info($"[TaskbarAppVolume] Fresh resolution at ({pt.X},{pt.Y}): appName='{appName}', anchorRect={anchorRect}, snapshot={matchedSnapshot}");
+            Logger.Debug($"[TaskbarAppVolume] Fresh resolution at ({pt.X},{pt.Y}): appName='{appName}', anchorRect={anchorRect}, snapshot={matchedSnapshot}");
         }
 
         float stepFraction = Math.Clamp(SettingsManager.Current.VolumeScrollStep, 1, 20) / 100.0f;
-        float step = (delta > 0 ? 1 : -1) * stepFraction;
+        _appScrollAccumulator += (delta / 120.0f) * stepFraction;
+        if (MathF.Abs(_appScrollAccumulator) < 0.005f)
+        {
+            return;
+        }
+
+        float step = _appScrollAccumulator;
+        _appScrollAccumulator = 0f;
 
         if (!string.IsNullOrEmpty(appName) && session == null && !_cachedSessionResolved)
         {
@@ -444,14 +484,9 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
 
         if (session != null)
         {
-            Logger.Info($"[TaskbarAppVolume] Adjusting per-app volume for '{session.DisplayName}' (PID {session.ProcessId}) by {step}");
+            Logger.Debug($"[TaskbarAppVolume] Adjusting per-app volume for '{session.DisplayName}' (PID {session.ProcessId}) by {step}");
             session.AdjustVolume(step);
-
-            if (mixer.ViewModel.IsAppFlyoutActive && mixer.ViewModel.ActiveAppDisplayName == session.DisplayName)
-            {
-                mixer.ViewModel.ActiveAppVolume = session.Volume;
-                mixer.ViewModel.IsActiveAppMuted = session.IsMuted;
-            }
+            mixer.ViewModel.UpdateActiveAppVolumeDisplay(session);
 
             if (anchorRect != Rect.Empty)
             {
@@ -465,7 +500,7 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
         }
         else
         {
-            Logger.Info($"[TaskbarAppVolume] No app session found for appName='{appName}', skipping volume adjustment.");
+            Logger.Debug($"[TaskbarAppVolume] No app session found for appName='{appName}', skipping volume adjustment.");
         }
     }
 
@@ -1066,9 +1101,26 @@ public sealed partial class TaskbarAppVolumeService : IDisposable
             return false;
         }
 
-        Logger.Debug($"[TaskbarVolumeIconScroll] Adjusting master volume at ({screenPoint.X}, {screenPoint.Y}), delta={delta}.");
-        _mainWindow.AdjustMasterVolumeFromWheel(delta);
+        Interlocked.Add(ref _pendingMasterWheelDelta, delta);
+        if (Interlocked.CompareExchange(ref _masterWheelDispatchPending, 1, 0) == 0)
+        {
+            _mainWindow.Dispatcher.BeginInvoke(ProcessPendingMasterWheelScroll, DispatcherPriority.Input);
+        }
+
         return true;
+    }
+
+    private void ProcessPendingMasterWheelScroll()
+    {
+        Interlocked.Exchange(ref _masterWheelDispatchPending, 0);
+        int delta = Interlocked.Exchange(ref _pendingMasterWheelDelta, 0);
+        if (_isDisposed || delta == 0 || !SettingsManager.Current.TaskbarVolumeIconScrollEnabled)
+        {
+            return;
+        }
+
+        Logger.Debug($"[TaskbarVolumeIconScroll] Adjusting master volume, delta={delta}.");
+        _mainWindow.AdjustMasterVolumeFromWheel(delta);
     }
 
     private bool IsCachedVolumeIconPoint(Point screenPoint)
