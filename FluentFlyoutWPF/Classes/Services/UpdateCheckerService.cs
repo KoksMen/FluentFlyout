@@ -19,7 +19,7 @@ namespace FluentFlyoutWPF.Classes.Services;
 public static class UpdateCheckerService
 {
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
-    private const string FallbackAppVersion = "2.15.0-f3.0.0";
+    private const string FallbackAppVersion = "2.15.0-f3.0.1";
 
     public static string CurrentAppVersion { get; } = ResolveCurrentAppVersion();
     public const string GitHubRepoOwner = "KoksMen";
